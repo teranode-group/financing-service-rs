@@ -25,7 +25,8 @@
 //!   funding's inputs per submit deadline, instead of every request's;
 //! * **when `mapi_lite.max_submits_in_flight` are already waiting**, so a
 //!   mapi-lite that is slowing down but still answering cannot gather more
-//!   submissions than that before the first of them times out.
+//!   submissions than that before the first of them times out. Those sent
+//!   before the last hold began do not count, as below.
 //!
 //! A verdict on the transaction, a refusal included, is mapi-lite answering,
 //! and ends the hold if it is on a submission sent since the hold began. A
@@ -35,8 +36,9 @@
 //! sent every waiting funding into the stall. Earlier
 //! ones do not end it: they were sent before mapi-lite fell behind, and say
 //! nothing about whether it has caught up. Nor, once it has ended, do they
-//! start another, still waiting past the ceiling or ending unknown: the hold
-//! they were part of already counted them.
+//! start another, still waiting past the ceiling or ending unknown, or count
+//! against `max_submits_in_flight`: the hold they were part of already
+//! counted them.
 //!
 //! How long a submission has waited counts from when it was let through, its
 //! retries included: uls-client retries a refused connection or a `5xx` within
@@ -227,13 +229,20 @@ impl SubmitGate {
                         );
                     }
                 }
-                if self.max_in_flight > 0 && self.in_flight.len() >= self.max_in_flight {
-                    return (
-                        Err(HeldBack::Full {
-                            in_flight: self.in_flight.len(),
-                        }),
-                        None,
-                    );
+                // Nor do they count against the cap (#186 review): with it
+                // filled by them, every funding after a hold ended was
+                // refused until they had drained, up to
+                // `total_timeout_seconds`, where the hold had still let one
+                // at a time through. Together with them, the submissions
+                // waiting can briefly pass the cap; they are not coming back
+                // in time anyway.
+                let waiting = self
+                    .in_flight
+                    .values()
+                    .filter(|at| self.unaccounted(**at))
+                    .count();
+                if self.max_in_flight > 0 && waiting >= self.max_in_flight {
+                    return (Err(HeldBack::Full { in_flight: waiting }), None);
                 }
             }
         }
@@ -470,6 +479,40 @@ mod tests {
             held(&mut gate, t0 + secs(1)),
             HeldBack::Full { in_flight: 3 }
         );
+    }
+
+    /// #186 review: once a hold has ended, the submissions from before it do
+    /// not count against `max_submits_in_flight` either. With the cap filled
+    /// by them, every funding was refused as `Full` until they drained.
+    #[test]
+    fn cs_753_submissions_from_before_a_hold_do_not_fill_the_cap_once_it_ends() {
+        let mut gate = SubmitGate::new(3);
+        let t0 = Instant::now();
+        let stuck: Vec<u64> = (0..3).map(|_| admit(&mut gate, t0)).collect();
+        assert!(matches!(
+            held(&mut gate, t0 + secs(14)),
+            HeldBack::Stalled { .. }
+        ));
+        let probe = admit(&mut gate, t0 + secs(15));
+        assert!(matches!(
+            gate.finish(probe, t0 + secs(16), Outcome::Answered),
+            Some(Transition::Resumed(_))
+        ));
+
+        // The three from before the hold still wait, and fundings go.
+        let sent: Vec<u64> = (0..3).map(|_| admit(&mut gate, t0 + secs(17))).collect();
+        // The cap counts the ones sent since.
+        assert_eq!(
+            held(&mut gate, t0 + secs(17)),
+            HeldBack::Full { in_flight: 3 }
+        );
+        assert_eq!(gate.holding_since(), None);
+        gate.finish(sent[0], t0 + secs(18), Outcome::Answered);
+        admit(&mut gate, t0 + secs(18));
+        for id in stuck {
+            gate.finish(id, t0 + secs(45), Outcome::Unknown);
+        }
+        assert_eq!(gate.holding_since(), None);
     }
 
     /// A submission that never reached mapi-lite, or that it answered with an
