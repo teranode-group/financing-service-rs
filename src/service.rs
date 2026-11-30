@@ -3491,6 +3491,74 @@ mod tests {
         }
     }
 
+    /// CS-756: an input quarantined before a restart is still held out after
+    /// it. The quarantine was in memory only, so a restarted service offered
+    /// the refused coin again at once -- the smallest suitable UTXO, so to
+    /// every funding -- and each was refused, as before CS-720.
+    #[tokio::test]
+    async fn cs_756_a_refused_input_stays_held_out_across_a_restart() {
+        use crate::test_support::{blockchain_listing, ScriptedBroadcaster};
+
+        let utxo = |seed: char, height, value| chain_gang::interface::UtxoEntry {
+            height,
+            tx_pos: 0,
+            tx_hash: seed.to_string().repeat(64),
+            value,
+        };
+        let listing = [
+            utxo(
+                'a',
+                chain_gang::interface::blockchain_interface::UNCONFIRMED_HEIGHT,
+                10_000,
+            ),
+            utxo('b', 1517000, 50_000),
+        ];
+        let phantom = "a".repeat(64);
+        let spends_phantom = |tx: &Tx| {
+            tx.inputs
+                .iter()
+                .any(|input| input.prev_output.hash.encode() == phantom)
+        };
+        let config = test_config(&unique_dynamic_config_path());
+        let request = FundRequest {
+            satoshi: 1_000,
+            ..sample_fund_request(TEST_CLIENT_ID)
+        };
+
+        let refusing = ScriptedBroadcaster::reading_reasons(vec![Some(BroadcastError::Rejected {
+            description: "Mempool error, retry again later. (details: 16 missing-inputs)"
+                .to_string(),
+            retryable: true,
+            conflicted_with: Vec::new(),
+        })]);
+        let before = service_with(
+            &config,
+            blockchain_listing(&config, &listing).await,
+            refusing.clone(),
+        )
+        .await;
+        fund_single_transaction(&before, &request)
+            .await
+            .expect_err("the phantom is refused");
+        assert!(spends_phantom(&refusing.sent()[0]));
+        drop(before);
+
+        let accepting = ScriptedBroadcaster::reading_reasons(vec![None]);
+        let after = service_with(
+            &config,
+            blockchain_listing(&config, &listing).await,
+            accepting.clone(),
+        )
+        .await;
+        fund_single_transaction(&after, &request)
+            .await
+            .expect("funds from another input");
+        assert!(
+            !spends_phantom(&accepting.sent()[0]),
+            "the restarted service offered the refused input again"
+        );
+    }
+
     /// CS-691, #160 review: a refusal from a broadcaster that cannot read
     /// the node's reason (`woc`, `uaas`) is marked so, and the claim is then
     /// released as one that may have been a conflict: its own change is not
@@ -4753,7 +4821,12 @@ mod tests {
             0,
             "nothing left claimed"
         );
-        assert_eq!(client.read().await.inflight_state(), held_before);
+        // Refused as a conflict, the input is quarantined (CS-720), and that
+        // is part of the state written now (CS-756). Nothing else is held.
+        let mut held_after = client.read().await.inflight_state();
+        assert_eq!(held_after.quarantined.len(), 1, "the conflicted input");
+        held_after.quarantined.clear();
+        assert_eq!(held_after, held_before);
     }
 
     /// CS-736: a broadcast refused before it was sent -- its rate-limit slot
