@@ -28,7 +28,9 @@
 //! An answer of any kind, a refusal included, is mapi-lite answering, and
 //! ends the hold if it is to a submission sent since the hold began. Earlier
 //! ones do not end it: they were sent before mapi-lite fell behind, and say
-//! nothing about whether it has caught up.
+//! nothing about whether it has caught up. Nor, once it has ended, do they
+//! start another, still waiting past the ceiling or ending unknown: the hold
+//! they were part of already counted them.
 //!
 //! Pure bookkeeping, with the time passed in, so it is tested without waiting.
 
@@ -106,6 +108,14 @@ pub struct SubmitGate {
     in_flight: HashMap<u64, Instant>,
     /// Since when fundings have been held back, if they are.
     holding_since: Option<Instant>,
+    /// When the last hold began. A submission sent before it has already been
+    /// accounted for by that hold: still waiting past the ceiling, or ending
+    /// unknown, it says nothing new about mapi-lite, so it starts no hold of
+    /// its own once that one has ended (#186 review). Otherwise each one still
+    /// in flight from before a hold -- up to `total_timeout_seconds` -- started
+    /// a new hold the moment a probe ended the last, and the gate stayed one at
+    /// a time until they had all drained.
+    last_hold_began: Option<Instant>,
 }
 
 impl SubmitGate {
@@ -115,7 +125,19 @@ impl SubmitGate {
             next_id: 0,
             in_flight: HashMap::new(),
             holding_since: None,
+            last_hold_began: None,
         }
+    }
+
+    /// Whether a submission let through at `admitted` can still start a hold:
+    /// it was sent since the last one began, or there has been none.
+    fn unaccounted(&self, admitted: Instant) -> bool {
+        self.last_hold_began.is_none_or(|began| admitted >= began)
+    }
+
+    fn hold(&mut self, now: Instant) {
+        self.holding_since = Some(now);
+        self.last_hold_began = Some(now);
     }
 
     /// Whether fundings are being held back, and since when.
@@ -147,10 +169,16 @@ impl SubmitGate {
                 }
             }
             None => {
-                if let Some(oldest) = self.in_flight.values().min() {
-                    let waited = now.saturating_duration_since(*oldest);
+                let oldest = self
+                    .in_flight
+                    .values()
+                    .copied()
+                    .filter(|at| self.unaccounted(*at))
+                    .min();
+                if let Some(oldest) = oldest {
+                    let waited = now.saturating_duration_since(oldest);
                     if waited > ceiling {
-                        self.holding_since = Some(now);
+                        self.hold(now);
                         return (
                             Err(HeldBack::Stalled { waited, ceiling }),
                             Some(Transition::HoldingAfterWait(waited)),
@@ -182,8 +210,8 @@ impl SubmitGate {
                 self.holding_since = None;
                 Some(Transition::Resumed(now.saturating_duration_since(since)))
             }
-            (Outcome::Unknown, None) => {
-                self.holding_since = Some(now);
+            (Outcome::Unknown, None) if self.unaccounted(admitted) => {
+                self.hold(now);
                 Some(Transition::HoldingAfterUnknown)
             }
             _ => None,
@@ -314,6 +342,73 @@ mod tests {
             gate.finish(probe, t0 + secs(43), Outcome::Answered),
             Some(Transition::Resumed(_))
         ));
+    }
+
+    /// #186 review: once a probe has ended a hold, submissions sent before it
+    /// began start no new one, though they are still waiting past the ceiling,
+    /// and when they end unknown, as they will. They were accounted for by the
+    /// hold they were part of.
+    #[test]
+    fn cs_753_submissions_from_before_a_hold_do_not_start_another_once_it_ends() {
+        let mut gate = SubmitGate::new(0);
+        let t0 = Instant::now();
+        let stuck: Vec<u64> = (0..3).map(|_| admit(&mut gate, t0)).collect();
+        assert!(matches!(
+            held(&mut gate, t0 + secs(11)),
+            HeldBack::Stalled { .. }
+        ));
+        let probe = admit(&mut gate, t0 + secs(12));
+        assert!(matches!(
+            gate.finish(probe, t0 + secs(13), Outcome::Answered),
+            Some(Transition::Resumed(_))
+        ));
+
+        // Still waiting, 14s in: fundings go regardless, and no hold starts.
+        let (verdict, transition) = gate.admit(t0 + secs(14), CEILING);
+        let next = verdict.expect("let through");
+        assert_eq!(transition, None);
+        assert_eq!(gate.holding_since(), None);
+        gate.finish(next, t0 + secs(14), Outcome::Answered);
+        admit(&mut gate, t0 + secs(30));
+
+        // Their deadline runs out: unknown, and still no hold.
+        for id in stuck {
+            assert_eq!(gate.finish(id, t0 + secs(45), Outcome::Unknown), None);
+        }
+        assert_eq!(gate.holding_since(), None);
+    }
+
+    /// Submissions sent after a hold has begun still start the next one:
+    /// by waiting past the ceiling, or by ending unknown.
+    #[test]
+    fn cs_753_a_submission_sent_after_a_hold_began_can_start_the_next() {
+        let mut gate = SubmitGate::new(0);
+        let t0 = Instant::now();
+        let first = admit(&mut gate, t0);
+        gate.finish(first, t0 + secs(42), Outcome::Unknown);
+        let probe = admit(&mut gate, t0 + secs(43));
+        gate.finish(probe, t0 + secs(44), Outcome::Answered);
+        assert_eq!(gate.holding_since(), None);
+
+        // Sent after that hold began, and waiting past the ceiling.
+        let slow = admit(&mut gate, t0 + secs(50));
+        assert!(matches!(
+            gate.admit(t0 + secs(61), CEILING),
+            (
+                Err(HeldBack::Stalled { .. }),
+                Some(Transition::HoldingAfterWait(_))
+            )
+        ));
+        let probe = admit(&mut gate, t0 + secs(62));
+        gate.finish(probe, t0 + secs(63), Outcome::Answered);
+        // `slow` was part of the hold that just ended, so its unknown end is not
+        // a new one; a submission sent since is.
+        assert_eq!(gate.finish(slow, t0 + secs(92), Outcome::Unknown), None);
+        let later = admit(&mut gate, t0 + secs(93));
+        assert_eq!(
+            gate.finish(later, t0 + secs(136), Outcome::Unknown),
+            Some(Transition::HoldingAfterUnknown)
+        );
     }
 
     #[test]
