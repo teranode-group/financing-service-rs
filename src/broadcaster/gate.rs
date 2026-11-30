@@ -17,37 +17,52 @@
 //! * **while mapi-lite is not answering.** It stops answering in time either
 //!   way it can be seen: a submit ended in an unknown outcome, or one still in
 //!   flight has waited longer than mapi-lite's own submit ceiling, past which
-//!   mapi-lite answers `504` itself. Then one submission at a time is sent,
-//!   as a probe, and the rest are held back until one sent since answers.
+//!   mapi-lite answers `504` itself, and the margin an attempt is given over
+//!   it for the network ([`SUBMIT_CEILING_MARGIN`]). Then one submission at a
+//!   time is sent, as a probe, and the rest are held back until mapi-lite
+//!   gives a verdict on one sent since.
 //!   The probe can still end unknown and hold its inputs; that is one
 //!   funding's inputs per submit deadline, instead of every request's;
 //! * **when `mapi_lite.max_submits_in_flight` are already waiting**, so a
 //!   mapi-lite that is slowing down but still answering cannot gather more
 //!   submissions than that before the first of them times out.
 //!
-//! An answer of any kind, a refusal included, is mapi-lite answering, and
-//! ends the hold if it is to a submission sent since the hold began. Earlier
+//! A verdict on the transaction, a refusal included, is mapi-lite answering,
+//! and ends the hold if it is on a submission sent since the hold began. A
+//! failure to reach mapi-lite, or an error status from it, is not (#186
+//! review): under overload a connect that times out or is refused says
+//! nothing about whether mapi-lite has caught up, and taking it for an answer
+//! sent every waiting funding into the stall. Earlier
 //! ones do not end it: they were sent before mapi-lite fell behind, and say
 //! nothing about whether it has caught up. Nor, once it has ended, do they
 //! start another, still waiting past the ceiling or ending unknown: the hold
 //! they were part of already counted them.
+//!
+//! How long a submission has waited counts from when it was let through, its
+//! retries included: uls-client retries a refused connection or a `5xx` within
+//! the submit deadline. A mapi-lite answering `503` to every attempt can so
+//! start a hold, but those submissions fail anyway, and the hold ends with the
+//! first verdict.
 //!
 //! Pure bookkeeping, with the time passed in, so it is tested without waiting.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::config::SUBMIT_CEILING_MARGIN;
+
 /// What a submission let through ended as, for [`SubmitGate::finish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// mapi-lite answered: accepted, refused, or unable to reach a node. The
-    /// outcome is known, whatever it is.
+    /// mapi-lite gave its verdict on the transaction: accepted, or refused.
     Answered,
     /// The submit ended without an answer that can be believed: the outcome
     /// is unknown, and its inputs are held.
     Unknown,
-    /// Nothing was sent after all, or the submit was dropped before it ended.
-    /// Says nothing about mapi-lite.
+    /// Nothing was delivered -- mapi-lite could not be reached, answered an
+    /// error status, or signs with an untrusted key -- or the submit was
+    /// dropped before it ended. Says nothing about whether mapi-lite is
+    /// answering in time.
     Neutral,
 }
 
@@ -67,8 +82,13 @@ pub enum Transition {
 pub enum HeldBack {
     /// Holding, and this many seconds ago; the probe is still waiting.
     ProbeWaiting { holding_for: Duration },
-    /// Holding from now: a submission has waited this long, past the ceiling.
-    Stalled { waited: Duration, ceiling: Duration },
+    /// Holding from now: a submission has waited this long, past the ceiling
+    /// and the margin over it.
+    Stalled {
+        waited: Duration,
+        ceiling: Duration,
+        margin: Duration,
+    },
     /// This many submissions are waiting already, the configured most.
     Full { in_flight: usize },
 }
@@ -82,12 +102,18 @@ impl std::fmt::Display for HeldBack {
                  is sent until it does, and that one is still waiting (CS-753)",
                 holding_for.as_secs()
             ),
-            HeldBack::Stalled { waited, ceiling } => write!(
+            HeldBack::Stalled {
+                waited,
+                ceiling,
+                margin,
+            } => write!(
                 f,
                 "held back: a submission has waited {}s on mapi-lite, past its {}s submit \
-                 ceiling, so one funding at a time is sent until it answers again (CS-753)",
+                 ceiling and {}s for the network, so one funding at a time is sent until it \
+                 answers again (CS-753)",
                 waited.as_secs(),
-                ceiling.as_secs()
+                ceiling.as_secs(),
+                margin.as_secs()
             ),
             HeldBack::Full { in_flight } => write!(
                 f,
@@ -103,6 +129,12 @@ impl std::fmt::Display for HeldBack {
 pub struct SubmitGate {
     /// The most submissions in flight at once; 0 is no limit.
     max_in_flight: usize,
+    /// How much longer than mapi-lite's ceiling a submission may wait before
+    /// it counts as stalled: what crossing the network adds to mapi-lite's own
+    /// clock, the margin an attempt is given (#186 review). Without it, a
+    /// submission mapi-lite answered just inside its ceiling could be seen
+    /// past it here and start a hold.
+    margin: Duration,
     next_id: u64,
     /// When each submission in flight was let through, by its id.
     in_flight: HashMap<u64, Instant>,
@@ -120,8 +152,14 @@ pub struct SubmitGate {
 
 impl SubmitGate {
     pub fn new(max_in_flight: usize) -> Self {
+        Self::with_margin(max_in_flight, SUBMIT_CEILING_MARGIN)
+    }
+
+    /// [`Self::new`] with another margin over the ceiling.
+    pub fn with_margin(max_in_flight: usize, margin: Duration) -> Self {
         SubmitGate {
             max_in_flight,
+            margin,
             next_id: 0,
             in_flight: HashMap::new(),
             holding_since: None,
@@ -177,10 +215,14 @@ impl SubmitGate {
                     .min();
                 if let Some(oldest) = oldest {
                     let waited = now.saturating_duration_since(oldest);
-                    if waited > ceiling {
+                    if waited > ceiling + self.margin {
                         self.hold(now);
                         return (
-                            Err(HeldBack::Stalled { waited, ceiling }),
+                            Err(HeldBack::Stalled {
+                                waited,
+                                ceiling,
+                                margin: self.margin,
+                            }),
                             Some(Transition::HoldingAfterWait(waited)),
                         );
                     }
@@ -320,22 +362,25 @@ mod tests {
         let mut gate = SubmitGate::new(0);
         let t0 = Instant::now();
         let stuck = admit(&mut gate, t0);
-        // Still within the ceiling: others go.
-        admit(&mut gate, t0 + secs(10));
+        // Past the 10s ceiling, but within the 3s margin over it for the
+        // network: mapi-lite may have answered in time by its own clock (#186
+        // review). Others go.
+        admit(&mut gate, t0 + secs(13));
 
-        let (verdict, transition) = gate.admit(t0 + secs(11), CEILING);
+        let (verdict, transition) = gate.admit(t0 + secs(14), CEILING);
         assert_eq!(
             verdict,
             Err(HeldBack::Stalled {
-                waited: secs(11),
-                ceiling: CEILING
+                waited: secs(14),
+                ceiling: CEILING,
+                margin: SUBMIT_CEILING_MARGIN,
             })
         );
-        assert_eq!(transition, Some(Transition::HoldingAfterWait(secs(11))));
+        assert_eq!(transition, Some(Transition::HoldingAfterWait(secs(14))));
 
         // Holding now, with no probe out: the next one is the probe.
-        let probe = admit(&mut gate, t0 + secs(12));
-        held(&mut gate, t0 + secs(12));
+        let probe = admit(&mut gate, t0 + secs(15));
+        held(&mut gate, t0 + secs(15));
         // The stuck one ending unknown changes nothing: already holding.
         assert_eq!(gate.finish(stuck, t0 + secs(42), Outcome::Unknown), None);
         assert!(matches!(
@@ -354,21 +399,21 @@ mod tests {
         let t0 = Instant::now();
         let stuck: Vec<u64> = (0..3).map(|_| admit(&mut gate, t0)).collect();
         assert!(matches!(
-            held(&mut gate, t0 + secs(11)),
+            held(&mut gate, t0 + secs(14)),
             HeldBack::Stalled { .. }
         ));
-        let probe = admit(&mut gate, t0 + secs(12));
+        let probe = admit(&mut gate, t0 + secs(15));
         assert!(matches!(
-            gate.finish(probe, t0 + secs(13), Outcome::Answered),
+            gate.finish(probe, t0 + secs(16), Outcome::Answered),
             Some(Transition::Resumed(_))
         ));
 
-        // Still waiting, 14s in: fundings go regardless, and no hold starts.
-        let (verdict, transition) = gate.admit(t0 + secs(14), CEILING);
+        // Still waiting, 17s in: fundings go regardless, and no hold starts.
+        let (verdict, transition) = gate.admit(t0 + secs(17), CEILING);
         let next = verdict.expect("let through");
         assert_eq!(transition, None);
         assert_eq!(gate.holding_since(), None);
-        gate.finish(next, t0 + secs(14), Outcome::Answered);
+        gate.finish(next, t0 + secs(17), Outcome::Answered);
         admit(&mut gate, t0 + secs(30));
 
         // Their deadline runs out: unknown, and still no hold.
@@ -393,14 +438,14 @@ mod tests {
         // Sent after that hold began, and waiting past the ceiling.
         let slow = admit(&mut gate, t0 + secs(50));
         assert!(matches!(
-            gate.admit(t0 + secs(61), CEILING),
+            gate.admit(t0 + secs(64), CEILING),
             (
                 Err(HeldBack::Stalled { .. }),
                 Some(Transition::HoldingAfterWait(_))
             )
         ));
-        let probe = admit(&mut gate, t0 + secs(62));
-        gate.finish(probe, t0 + secs(63), Outcome::Answered);
+        let probe = admit(&mut gate, t0 + secs(65));
+        gate.finish(probe, t0 + secs(66), Outcome::Answered);
         // `slow` was part of the hold that just ended, so its unknown end is not
         // a new one; a submission sent since is.
         assert_eq!(gate.finish(slow, t0 + secs(92), Outcome::Unknown), None);
@@ -427,6 +472,9 @@ mod tests {
         );
     }
 
+    /// A submission that never reached mapi-lite, or that it answered with an
+    /// error status, is no verdict on the transaction: it neither starts a
+    /// hold nor ends one (#186 review).
     #[test]
     fn cs_753_a_submission_that_never_left_says_nothing_about_mapi_lite() {
         let mut gate = SubmitGate::new(0);
@@ -455,11 +503,15 @@ mod tests {
         let full = HeldBack::Full { in_flight: 100 }.to_string();
         assert!(full.contains("mapi_lite.max_submits_in_flight"), "{full}");
         let stalled = HeldBack::Stalled {
-            waited: secs(11),
+            waited: secs(14),
             ceiling: CEILING,
+            margin: SUBMIT_CEILING_MARGIN,
         }
         .to_string();
-        assert!(stalled.contains("waited 11s"), "{stalled}");
-        assert!(stalled.contains("10s submit ceiling"), "{stalled}");
+        assert!(stalled.contains("waited 14s"), "{stalled}");
+        assert!(
+            stalled.contains("10s submit ceiling and 3s for the network"),
+            "{stalled}"
+        );
     }
 }

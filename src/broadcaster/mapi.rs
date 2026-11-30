@@ -446,12 +446,17 @@ impl MapiBroadcaster {
             outcome: Outcome::Neutral,
         };
         let result = self.send(&raw, &options).await;
+        // Only a verdict on the transaction is mapi-lite answering. An upstream
+        // error is a connect that was refused or timed out, or an error status:
+        // under overload, a probe that cannot connect said nothing about
+        // whether mapi-lite has caught up, and ending the hold on it sent
+        // every waiting funding into the stall (#186 review).
         admission.outcome = match &result {
-            Ok(_) | Err(BroadcastError::Rejected { .. }) | Err(BroadcastError::Upstream(_)) => {
-                Outcome::Answered
-            }
+            Ok(_) | Err(BroadcastError::Rejected { .. }) => Outcome::Answered,
             Err(BroadcastError::Indeterminate(_)) => Outcome::Unknown,
-            Err(BroadcastError::Untrusted(_)) | Err(BroadcastError::NotSent(_)) => Outcome::Neutral,
+            Err(BroadcastError::Upstream(_))
+            | Err(BroadcastError::Untrusted(_))
+            | Err(BroadcastError::NotSent(_)) => Outcome::Neutral,
         };
         result
     }
@@ -1144,6 +1149,20 @@ mod tests {
             .await;
     }
 
+    /// Waits until `server` has received `n` requests, so a broadcast spawned
+    /// before is known to have been let through the gate and to be waiting
+    /// on the mock. A fixed sleep assumed that, and a loaded runner could
+    /// schedule the spawned task late (#186 review).
+    async fn until_received(server: &MockServer, n: usize) {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap_or_default().len() < n {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "mapi-lite never received {n} requests");
+    }
+
     fn not_sent_detail(error: BroadcastError) -> String {
         match error {
             BroadcastError::NotSent(detail) => detail,
@@ -1181,7 +1200,7 @@ mod tests {
             let broadcaster = Arc::clone(&broadcaster);
             async move { broadcaster.broadcast_tx(&sample_tx()).await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until_received(&server, 1).await;
 
         let held = broadcaster
             .broadcast_tx(&sample_tx())
@@ -1201,6 +1220,47 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
+    /// #186 review: a probe mapi-lite gives no verdict on -- an error status,
+    /// as from a connect that fails -- does not end the hold. Under overload,
+    /// a probe that could not get through said nothing about whether
+    /// mapi-lite had caught up. A verdict does end it.
+    #[tokio::test]
+    async fn cs_753_a_probe_that_gets_no_verdict_does_not_end_the_hold() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mapi/txs"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let broadcaster = on_budget(&config(&server), 13, 0, 45);
+        broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect_err("unknown");
+        assert!(broadcaster.holding_back());
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/mapi/txs"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let error = broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect_err("503");
+        assert!(matches!(error, BroadcastError::Upstream(_)), "{error:?}");
+        assert!(broadcaster.holding_back(), "no verdict, so still holding");
+
+        server.reset().await;
+        accepting_after(&server, Duration::ZERO).await;
+        broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect("the next probe is sent, and accepted");
+        assert!(!broadcaster.holding_back());
+    }
+
     /// CS-753: a submission waiting past mapi-lite's submit ceiling holds
     /// fundings back before any has timed out.
     #[tokio::test]
@@ -1208,15 +1268,16 @@ mod tests {
         let server = MockServer::start().await;
         accepting_after(&server, Duration::from_millis(500)).await;
         let broadcaster = Arc::new(broadcaster(&server));
-        // As if mapi-lite published a 0s ceiling: anything still waiting has
-        // waited past it.
+        // As if mapi-lite published a 0s ceiling, with no margin over it:
+        // anything still waiting has waited past both.
         broadcaster.seen_ceiling.store(1, Ordering::Relaxed);
+        *broadcaster.gate() = SubmitGate::with_margin(100, Duration::ZERO);
 
         let slow = tokio::spawn({
             let broadcaster = Arc::clone(&broadcaster);
             async move { broadcaster.broadcast_tx(&sample_tx()).await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until_received(&server, 1).await;
 
         let detail = not_sent_detail(
             broadcaster
@@ -1253,7 +1314,7 @@ mod tests {
             let broadcaster = Arc::clone(&broadcaster);
             async move { broadcaster.broadcast_tx(&sample_tx()).await }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until_received(&server, 1).await;
 
         let detail = not_sent_detail(
             broadcaster
