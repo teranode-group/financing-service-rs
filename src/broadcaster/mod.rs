@@ -15,6 +15,7 @@
 //! interface either way.
 
 pub mod factory;
+pub mod gate;
 pub mod mapi;
 pub mod woc;
 
