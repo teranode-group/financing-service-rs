@@ -467,10 +467,22 @@ pub struct MapiLiteConfig {
     /// the one form an override can (CS-636).
     #[serde(default, deserialize_with = "list_or_comma_separated")]
     pub miner_id_public_keys: Vec<String>,
+    /// The most submissions waiting on mapi-lite at once; a funding past it
+    /// is refused `broadcast_failed` before anything is sent, its inputs
+    /// given back (CS-753). A mapi-lite that slows down under load still
+    /// answers, so nothing else holds fundings back until the first submit
+    /// times out, and every one sent by then may time out too and hold its
+    /// inputs for the reservation window. 0 is no limit.
+    #[serde(default = "default_max_submits_in_flight")]
+    pub max_submits_in_flight: usize,
 }
 
 fn default_mapi_lite_total_timeout_seconds() -> u64 {
     45
+}
+
+fn default_max_submits_in_flight() -> usize {
+    100
 }
 
 /// mapi-lite's own default submit ceiling (its `submit_timeout_sec`),
@@ -555,6 +567,7 @@ impl MapiLiteConfig {
             auth_token: None,
             total_timeout_seconds: default_mapi_lite_total_timeout_seconds(),
             miner_id_public_keys: Vec::new(),
+            max_submits_in_flight: default_max_submits_in_flight(),
         }
     }
 
@@ -1981,7 +1994,21 @@ filename = "./data/dynamic.toml"
         assert_eq!(mapi_lite.base_url, "http://127.0.0.1:8080");
         assert_eq!(mapi_lite.auth_token, None);
         assert_eq!(mapi_lite.total_timeout_seconds, 45);
+        assert_eq!(mapi_lite.max_submits_in_flight, 100);
         assert!(mapi_lite.validate().is_ok());
+    }
+
+    #[test]
+    fn cs_753_max_submits_in_flight_can_be_set_and_0_is_no_limit() {
+        for (value, expected) in [("250", 250), ("0", 0)] {
+            let content = with_mapi_lite_section(&format!(
+                "base_url = \"http://127.0.0.1:8080\"\nmax_submits_in_flight = {value}\n"
+            ));
+            let config: Config = toml::from_str(&content).unwrap();
+            let mapi_lite = config.mapi_lite.expect("section present");
+            assert_eq!(mapi_lite.max_submits_in_flight, expected);
+            assert!(mapi_lite.validate().is_ok());
+        }
     }
 
     /// Against mapi-lite's default 10s ceiling and the default 45s deadline,

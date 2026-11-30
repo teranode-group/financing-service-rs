@@ -39,7 +39,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chain_gang::messages::Tx;
@@ -47,9 +47,11 @@ use chain_gang::util::Serializable;
 use uls_client::{Broadcast, BroadcastOptions, ClientError, MapiClient};
 use uls_core::wire::FeeAmount;
 
+use super::gate::{Outcome, SubmitGate, Transition};
 use super::{BroadcastError, TxBroadcaster, MAPI_LITE};
 use crate::config::{
-    MapiLiteConfig, SubmitBudget, MAPI_LITE_PROBE_TIMEOUT, RETRY_BACKOFF_BASE, RETRY_BACKOFF_CAP,
+    MapiLiteConfig, SubmitBudget, ASSUMED_SUBMIT_CEILING, MAPI_LITE_PROBE_TIMEOUT,
+    RETRY_BACKOFF_BASE, RETRY_BACKOFF_CAP,
 };
 use crate::telemetry::{client_span, in_span, SpanError, MAPI_RS_PEER_SERVICE};
 
@@ -82,6 +84,48 @@ pub struct MapiBroadcaster {
     /// Whether mapi-lite answered the last authenticated probe 401: it
     /// refuses `mapi_lite.auth_token`, or needs one and none is set (CS-632).
     token_refused: AtomicBool,
+    /// The submissions in flight, and whether new ones are held back because
+    /// mapi-lite has stopped answering in time (CS-753).
+    gate: Mutex<SubmitGate>,
+}
+
+/// A submission the gate let through, finished with its outcome when
+/// dropped: also when the funding is dropped mid-submit, which says nothing
+/// about mapi-lite.
+struct Admission<'a> {
+    broadcaster: &'a MapiBroadcaster,
+    id: u64,
+    outcome: Outcome,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let transition = self
+            .broadcaster
+            .gate()
+            .finish(self.id, Instant::now(), self.outcome);
+        log_transition(transition);
+    }
+}
+
+/// The log line for a change in whether fundings are held back (CS-753).
+fn log_transition(transition: Option<Transition>) {
+    match transition {
+        None => {}
+        Some(Transition::HoldingAfterUnknown) => log::warn!(
+            "mapi-lite left a submission without an answer, so its outcome is unknown: holding \
+             fundings back, sending one at a time until mapi-lite answers again (CS-753)"
+        ),
+        Some(Transition::HoldingAfterWait(waited)) => log::warn!(
+            "a submission has waited {}s on mapi-lite, past its submit ceiling: holding fundings \
+             back, sending one at a time until mapi-lite answers again (CS-753)",
+            waited.as_secs()
+        ),
+        Some(Transition::Resumed(after)) => log::info!(
+            "mapi-lite answers again: fundings are no longer held back, after {}s (CS-753)",
+            after.as_secs()
+        ),
+    }
 }
 
 /// Why mapi-lite cannot be used while it refuses the token (CS-632). Names the
@@ -126,6 +170,7 @@ impl MapiBroadcaster {
             pins_miner_ids: !config.miner_id_public_keys.is_empty(),
             untrusted_signer: Mutex::new(None),
             token_refused: AtomicBool::new(false),
+            gate: Mutex::new(SubmitGate::new(config.max_submits_in_flight)),
         })
     }
 
@@ -244,6 +289,25 @@ impl MapiBroadcaster {
             0 => None,
             plus_one => Some(Duration::from_secs(plus_one - 1)),
         }
+    }
+
+    /// mapi-lite's submit ceiling: as its last `/ready` published it, else
+    /// its default. No submission it answers in time waits longer.
+    fn submit_ceiling(&self) -> Duration {
+        match self.seen_ceiling.load(Ordering::Relaxed) {
+            0 => ASSUMED_SUBMIT_CEILING,
+            plus_one => Duration::from_secs(plus_one - 1),
+        }
+    }
+
+    fn gate(&self) -> std::sync::MutexGuard<'_, SubmitGate> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether fundings are being held back from mapi-lite (CS-753).
+    #[cfg(test)]
+    fn holding_back(&self) -> bool {
+        self.gate().holding_since().is_some()
     }
 
     /// The submit budget in force.
@@ -369,7 +433,32 @@ impl MapiBroadcaster {
             }
         }
 
-        let verdict = self.submitter().broadcast(&raw, &options).await;
+        // Held back, before anything is sent, while mapi-lite is not
+        // answering in time or too many submissions already wait on it
+        // (CS-753): sent, each would likely end unknown and hold its inputs
+        // for the reservation window. Held back, they go straight back.
+        let (verdict, transition) = self.gate().admit(Instant::now(), self.submit_ceiling());
+        log_transition(transition);
+        let id = verdict.map_err(|held| BroadcastError::NotSent(held.to_string()))?;
+        let mut admission = Admission {
+            broadcaster: self,
+            id,
+            outcome: Outcome::Neutral,
+        };
+        let result = self.send(&raw, &options).await;
+        admission.outcome = match &result {
+            Ok(_) | Err(BroadcastError::Rejected { .. }) | Err(BroadcastError::Upstream(_)) => {
+                Outcome::Answered
+            }
+            Err(BroadcastError::Indeterminate(_)) => Outcome::Unknown,
+            Err(BroadcastError::Untrusted(_)) | Err(BroadcastError::NotSent(_)) => Outcome::Neutral,
+        };
+        result
+    }
+
+    /// Sends `raw` and reads mapi-lite's verdict on it.
+    async fn send(&self, raw: &[u8], options: &BroadcastOptions) -> Result<String, BroadcastError> {
+        let verdict = self.submitter().broadcast(raw, options).await;
         self.note_signature(verdict.as_ref().err());
         match verdict.map_err(|e| self.in_this_services_terms(e))? {
             Broadcast::Accepted {
@@ -607,6 +696,7 @@ mod tests {
     use crate::test_support::{sample_tx, MAPI_TEST_SIGNER_WIF};
     use crate::util::tx_as_hexstr;
     use serde_json::{json, Value};
+    use std::sync::Arc;
     use std::time::Instant;
     use tracing::Instrument as _;
     use uls_core::envelope::EnvelopeSigner;
@@ -1042,6 +1132,146 @@ mod tests {
             None,
             "a 404 says nothing"
         );
+    }
+
+    /// A mock mapi-lite accepting every submission, after `delay`.
+    async fn accepting_after(server: &MockServer, delay: Duration) {
+        let txid = sample_tx().hash().encode();
+        Mock::given(method("POST"))
+            .and(path("/mapi/txs"))
+            .respond_with(ok(txs_payload(success(&txid, ""))).set_delay(delay))
+            .mount(server)
+            .await;
+    }
+
+    fn not_sent_detail(error: BroadcastError) -> String {
+        match error {
+            BroadcastError::NotSent(detail) => detail,
+            other => panic!("expected NotSent, got {other:?}"),
+        }
+    }
+
+    /// CS-753: a submission whose outcome is unknown holds fundings back.
+    /// While held, one at a time is sent as a probe and the rest are refused
+    /// before anything leaves; the probe's answer ends the hold.
+    #[tokio::test]
+    async fn cs_753_an_unknown_outcome_holds_fundings_back_until_a_probe_is_answered() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/mapi/txs"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let broadcaster = Arc::new(on_budget(&config(&server), 13, 0, 45));
+
+        let error = broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect_err("unknown");
+        assert!(
+            matches!(error, BroadcastError::Indeterminate(_)),
+            "{error:?}"
+        );
+        assert!(broadcaster.holding_back());
+
+        server.reset().await;
+        accepting_after(&server, Duration::from_millis(500)).await;
+        let probe = tokio::spawn({
+            let broadcaster = Arc::clone(&broadcaster);
+            async move { broadcaster.broadcast_tx(&sample_tx()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let held = broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect_err("held back");
+        assert!(!held.was_sent(), "nothing left: {held:?}");
+        let detail = not_sent_detail(held);
+        assert!(detail.contains("one funding at a time"), "{detail}");
+
+        probe.await.expect("joins").expect("the probe is accepted");
+        assert!(!broadcaster.holding_back());
+        broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect("sent again once mapi-lite answers");
+        // The probe and the one after it; the held-back one never arrived.
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// CS-753: a submission waiting past mapi-lite's submit ceiling holds
+    /// fundings back before any has timed out.
+    #[tokio::test]
+    async fn cs_753_a_submission_waiting_past_the_ceiling_holds_fundings_back() {
+        let server = MockServer::start().await;
+        accepting_after(&server, Duration::from_millis(500)).await;
+        let broadcaster = Arc::new(broadcaster(&server));
+        // As if mapi-lite published a 0s ceiling: anything still waiting has
+        // waited past it.
+        broadcaster.seen_ceiling.store(1, Ordering::Relaxed);
+
+        let slow = tokio::spawn({
+            let broadcaster = Arc::clone(&broadcaster);
+            async move { broadcaster.broadcast_tx(&sample_tx()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let detail = not_sent_detail(
+            broadcaster
+                .broadcast_tx(&sample_tx())
+                .await
+                .expect_err("held back"),
+        );
+        assert!(detail.contains("past its 0s submit ceiling"), "{detail}");
+        assert!(broadcaster.holding_back());
+
+        // It was sent before the hold began, so its answer does not end it...
+        slow.await.expect("joins").expect("accepted");
+        assert!(broadcaster.holding_back());
+        // ...a probe's does.
+        broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect("probe accepted");
+        assert!(!broadcaster.holding_back());
+    }
+
+    /// CS-753: past `max_submits_in_flight` waiting, a funding is refused
+    /// before anything is sent, and that is not a hold: the next one goes as
+    /// soon as one has answered.
+    #[tokio::test]
+    async fn cs_753_no_more_than_max_submits_in_flight_wait_on_mapi_lite() {
+        let server = MockServer::start().await;
+        accepting_after(&server, Duration::from_millis(500)).await;
+        let mut config = config(&server);
+        config.max_submits_in_flight = 1;
+        let broadcaster = Arc::new(MapiBroadcaster::new(&config).expect("builds"));
+
+        let first = tokio::spawn({
+            let broadcaster = Arc::clone(&broadcaster);
+            async move { broadcaster.broadcast_tx(&sample_tx()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let detail = not_sent_detail(
+            broadcaster
+                .broadcast_tx(&sample_tx())
+                .await
+                .expect_err("held back"),
+        );
+        assert!(
+            detail.contains("mapi_lite.max_submits_in_flight"),
+            "{detail}"
+        );
+        assert!(!broadcaster.holding_back());
+
+        first.await.expect("joins").expect("accepted");
+        broadcaster
+            .broadcast_tx(&sample_tx())
+            .await
+            .expect("room again");
     }
 
     #[tokio::test]
