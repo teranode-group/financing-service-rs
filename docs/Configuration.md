@@ -536,6 +536,7 @@ base_url = "http://127.0.0.1:8080"
 auth_token = "env:MAPI_AUTH_TOKEN"
 # total_timeout_seconds = 45
 # miner_id_public_keys = ["02…"]   # mapi-lite's minerId; see below
+# max_submits_in_flight = 100       # 0 = no limit; see "When mapi-lite stops answering in time"
 ```
 
 * `base_url` — **required.** Base URL of the mapi-lite server, `http://` or `https://`. Surrounding whitespace and a trailing `/` are stripped before the URL is validated or used, so the value that is checked at startup is the one that is requested.
@@ -544,6 +545,8 @@ auth_token = "env:MAPI_AUTH_TOKEN"
 * `total_timeout_seconds` — ceiling on a whole submit: every attempt and every back-off between them. Default `45`. The one timing setting for mapi-lite (CS-624): the rest is derived from it and from what mapi-lite publishes, below. It is the worst case a `POST /fund` caller — and the actix worker serving it — can be held by an unresponsive mapi-lite.
 
   On expiry the caller gets `broadcast_outcome_unknown` (HTTP 504) if an attempt was still in flight, because cancelling a request says nothing about what the server did with it and the transaction may be on the network; the service reserves that transaction's inputs in response — see [When the outcome is unknown](SupportedEndpoints.md#when-the-outcome-is-unknown). If instead the deadline was consumed by back-off between attempts that were all refused outright, nothing was ever delivered and the caller gets `broadcast_failed` (HTTP 502) with no reservation.
+
+* `max_submits_in_flight` — the most submissions waiting on mapi-lite at once. Default `100`; `0` is no limit. A funding past it is refused before anything is sent: see below (CS-753).
 
 **`timeout_seconds`, `max_retries` and `health_timeout_seconds` are gone (CS-624)**, and refused if present. They had to be kept in step with each other and with mapi-lite by hand. Now:
 
@@ -559,6 +562,17 @@ A `total_timeout_seconds` shorter than one attempt against the ceiling cuts ever
 | this service → mapi-lite, whole submit | `total_timeout_seconds` = 45s |
 | this service → mapi-lite, per attempt | mapi-lite's ceiling + 3s = 13s |
 | mapi-lite → node, whole submit | `submit_timeout_sec` = 10s, answered 504 |
+
+### When mapi-lite stops answering in time
+
+A submit mapi-lite does not answer in time ends as `broadcast_outcome_unknown`, and holds its inputs for ten minutes in case the transaction landed. Under overload that used to be every submit in flight: on a load run past the stack's limit, 9.6 to 20 BSV of a 20 BSV wallet ended up held, and every funding failed for ten minutes after the load had stopped (CS-747, CS-753). So the service now **holds fundings back** rather than sending them into that:
+
+* **While mapi-lite is not answering in time.** That is a submit that ended with its outcome unknown, or one still waiting past mapi-lite's submit ceiling, after which mapi-lite answers `504` itself, plus the 3s an attempt is given over it for the network. The wait counts from when the submission was let through, its retries included. From then on one funding at a time is sent, and the rest are refused until mapi-lite gives its verdict on one sent since. The one sent can still end unknown and hold its inputs: one funding's inputs per submit deadline, instead of every request's. A verdict ends the hold, a refusal included; a connection that fails, or an error status such as `503`, does not, since it says nothing about whether mapi-lite has caught up. Submissions sent before the hold began were part of it: once it has ended, they start no new one and do not count against `max_submits_in_flight`, though they may still be waiting past the ceiling and end unknown when their deadline runs out.
+* **When `max_submits_in_flight` submissions are already waiting.** A mapi-lite that is slowing down still answers, so nothing else stops the submissions piling up until the first of them times out, and every one sent by then may time out too. Not a hold: the next funding goes as soon as one has answered. Submissions sent before the last hold began are not counted, so with them the number waiting can briefly pass the limit.
+
+A funding held back is answered `broadcast_failed` (HTTP 502) with nothing sent, so its inputs go straight back and a retry is safe; Event retries it as `FUNDING_UNAVAILABLE`. The service log says why, naming the cause, and logs a line when the hold starts and when it ends. `GET /ready` is unchanged: mapi-lite's own readiness says whether it can work at all, and a hold can end a moment later.
+
+Raise `max_submits_in_flight` if fundings are held back while mapi-lite is keeping up: at a steady rate, the submissions waiting are about the rate times how long mapi-lite takes to answer. Lower it to hold back sooner. Each submission that times out holds one funding's inputs, so it is roughly how many could be held at once.
 
 When the section is present the service:
 
