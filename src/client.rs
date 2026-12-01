@@ -236,6 +236,15 @@ pub struct PersistedUncertainChange {
     pub since_unix: u64,
 }
 
+/// An input held out of selection after the broadcaster refused it as missing
+/// or conflicted, in a form that survives a restart (CS-756).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQuarantine {
+    pub tx_hash: String,
+    pub tx_pos: u32,
+    pub since_unix: u64,
+}
+
 /// What a client has broadcast that the chain may not have caught up with:
 /// the inputs its transactions spent and the change they created.
 ///
@@ -259,6 +268,11 @@ pub struct InflightState {
     /// Absent from a file an earlier version wrote, so read as empty.
     #[serde(default)]
     pub uncertain_change: Vec<PersistedUncertainChange>,
+    /// Inputs refused as missing or conflicted (CS-720), kept so a restart
+    /// inside the quarantine does not offer them again at once (CS-756).
+    /// Absent from a file an earlier version wrote, so read as empty.
+    #[serde(default)]
+    pub quarantined: Vec<PersistedQuarantine>,
 }
 
 impl InflightState {
@@ -268,6 +282,7 @@ impl InflightState {
             && self.handed_out.is_empty()
             && self.spent_change.is_empty()
             && self.uncertain_change.is_empty()
+            && self.quarantined.is_empty()
     }
 }
 
@@ -872,12 +887,28 @@ impl Client {
             .collect();
         uncertain_change.sort_by(|a, b| a.txid.cmp(&b.txid));
 
+        // Kept so a restart inside the quarantine does not offer a refused
+        // input again at once (CS-756): the read source still lists it, and
+        // as the smallest suitable UTXO every funding picked it and was
+        // refused, until each refusal had quarantined it again in memory.
+        let mut quarantined: Vec<PersistedQuarantine> = self
+            .quarantined
+            .iter()
+            .map(|((tx_hash, tx_pos), since)| PersistedQuarantine {
+                tx_hash: tx_hash.clone(),
+                tx_pos: *tx_pos,
+                since_unix: to_unix(*since, now, now_unix),
+            })
+            .collect();
+        quarantined.sort_by(|a, b| (&a.tx_hash, a.tx_pos).cmp(&(&b.tx_hash, b.tx_pos)));
+
         InflightState {
             reserved,
             pending_change,
             handed_out,
             spent_change,
             uncertain_change,
+            quarantined,
         }
     }
 
@@ -946,6 +977,14 @@ impl Client {
                         since,
                     },
                 );
+            }
+        }
+        // One that ran out while the service was down is not restored.
+        for held in state.quarantined {
+            if let Some(since) = from_unix(held.since_unix, now, now_unix)
+                .filter(|since| now.duration_since(*since) < REFUSED_INPUT_QUARANTINE)
+            {
+                self.quarantined.insert((held.tx_hash, held.tx_pos), since);
             }
         }
     }
@@ -2714,6 +2753,60 @@ mod tests {
         assert_eq!(next(&mut client), 50_000, "held out though listed");
         client.backdate_quarantine(REFUSED_INPUT_QUARANTINE);
         assert_eq!(next(&mut client), 10_000, "offered again after it");
+    }
+
+    /// CS-756: a quarantine survives a restart. A client restored from what
+    /// the quarantining one wrote holds the refused input out, though the read
+    /// source lists it, until its ten minutes are up; one that ran out while
+    /// the service was down is not restored.
+    #[test]
+    fn cs_756_a_quarantine_survives_a_restart_until_it_ends() {
+        let mut client = test_client_with_utxos(&[10_000, 50_000]);
+        let listed = client.unspent.clone();
+        let (_, plan) = client
+            .plan_funding_tx(&sample_fund_request(1_000))
+            .expect("plans");
+        client.claim_inputs(&plan);
+        client.release_claim(&plan, false);
+        assert_eq!(client.quarantine_refused_inputs(&plan, true), 1);
+        let written = client.inflight_state();
+        assert_eq!(written.quarantined.len(), 1);
+        assert!(!written.is_empty(), "a quarantine alone is written");
+        // Through the file's own encoding, as a restart reads it.
+        let written: InflightState =
+            serde_json::from_str(&serde_json::to_string(&written).unwrap()).unwrap();
+
+        let next = |client: &mut Client| {
+            client.apply_chain_state(listed.clone());
+            let (_, plan) = client
+                .plan_funding_tx(&sample_fund_request(1_000))
+                .expect("plans");
+            plan.spent_outpoints[0].value
+        };
+        let mut restarted = test_client_with_utxos(&[]);
+        restarted.restore_inflight_state(written.clone());
+        assert_eq!(next(&mut restarted), 50_000, "still held out");
+        restarted.backdate_quarantine(REFUSED_INPUT_QUARANTINE);
+        assert_eq!(next(&mut restarted), 10_000, "offered again after it");
+
+        let mut ran_out = written;
+        ran_out.quarantined[0].since_unix -= REFUSED_INPUT_QUARANTINE.as_secs();
+        let mut restarted = test_client_with_utxos(&[]);
+        restarted.restore_inflight_state(ran_out);
+        assert_eq!(next(&mut restarted), 10_000, "ran out while down");
+    }
+
+    /// CS-756: a file an earlier version wrote, with no quarantine in it,
+    /// still loads, as having none.
+    #[test]
+    fn cs_756_a_state_written_before_quarantines_were_kept_still_loads() {
+        let state: InflightState = serde_json::from_str(
+            r#"{"reserved":[{"tx_hash":"aa","tx_pos":1,"since_unix":1}],"pending_change":[],
+                "handed_out":[],"spent_change":[],"uncertain_change":[]}"#,
+        )
+        .expect("loads");
+        assert!(state.quarantined.is_empty());
+        assert_eq!(state.reserved.len(), 1);
     }
 
     /// #167 review: after a missing-inputs refusal only the unconfirmed
