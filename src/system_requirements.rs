@@ -151,11 +151,19 @@ mod tests {
 
     #[test]
     fn sr_lim_002_https_is_not_provided_by_the_service_binary() {
+        // actix-web serves TLS only through its `rustls-*` or `openssl`
+        // features, and each of them pulls in actix-tls. rustls itself is a
+        // dependency, but only to set the outbound clients' TLS policy
+        // (CS-774, src/tls_policy.rs); nothing here accepts TLS.
+        let lock = std::fs::read_to_string("Cargo.lock").unwrap();
+        assert!(!lock.contains("name = \"actix-tls\""));
         let manifest = std::fs::read_to_string("Cargo.toml").unwrap();
-        assert!(!manifest.contains("rustls"));
         assert!(!manifest.contains("native-tls"));
+        assert!(!manifest.contains("openssl"));
         let main_source = include_str!("main.rs");
-        assert!(!main_source.contains("rustls"));
+        for server_tls in ["rustls", "openssl", "bind_rustls", "ServerConfig"] {
+            assert!(!main_source.contains(server_tls), "{server_tls}");
+        }
     }
 
     #[test]

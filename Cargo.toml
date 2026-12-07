@@ -68,6 +68,13 @@ uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "d60
 # major.minor as mapi-lite's so one reqwest resolves; its TLS backend is
 # whatever uls-client enables.
 reqwest = { version = "0.13", default-features = false }
+# The outbound TLS policy, set here once for every client (CS-774): offer the
+# hybrid post-quantum group X25519MLKEM768 first. reqwest takes rustls without
+# its default features, which drops `prefer-post-quantum`; depending on rustls
+# with it turns it back on for the one rustls every client resolves to. Without
+# it X25519 goes first, and a server that wants the hybrid group (WhatsOnChain
+# does) answers with a HelloRetryRequest: one more round trip per connection.
+rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
 
 [dev-dependencies]
 actix-http = "3.20.3"
