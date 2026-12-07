@@ -4,7 +4,7 @@ use chain_gang::network::Network;
 use log::debug;
 use serde::{Deserialize, Serialize};
 
-use crate::secrets::resolve_secret;
+use crate::secrets::{resolve_secret, Secret};
 
 /// Blockchain Interface Configuration
 #[derive(Debug, Deserialize, Clone)]
@@ -191,7 +191,8 @@ impl BlockchainInterfaceConfig {
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 pub struct ClientConfig {
     pub client_id: String,
-    pub wif_key: String,
+    /// Wiped on drop and hidden from `Debug` (CS-785).
+    pub wif_key: Secret,
     /// When set, required for this client's API endpoints.
     #[serde(default)]
     pub api_key: Option<String>,
@@ -872,6 +873,16 @@ impl ClientConfig {
 }
 
 impl Config {
+    /// Wipes the static clients' keys once the service has built their
+    /// wallets (CS-785). `load_config` resolves them, so without this `main`
+    /// would hold every client's WIF, as text, for as long as the process runs.
+    /// The wallets keep the key as a signing key, which wipes itself.
+    pub fn forget_client_keys(&mut self) {
+        for client in self.client.iter_mut().flatten() {
+            client.wif_key = Secret::default();
+        }
+    }
+
     /// Whether this is a network whose coins are worth protecting: mainnet,
     /// or testnet, whose wallets are shared and slow to refill (CS-514).
     pub fn is_production_network(&self) -> bool {
@@ -1052,7 +1063,7 @@ impl Config {
 }
 
 fn resolve_client_config(mut client: ClientConfig) -> Result<ClientConfig, String> {
-    client.wif_key = resolve_secret(&client.wif_key)?;
+    client.wif_key = Secret::new(resolve_secret(client.wif_key.expose())?);
     client.api_key = client.api_key.map(|key| resolve_secret(&key)).transpose()?;
     Ok(client)
 }
@@ -1203,7 +1214,7 @@ mod tests {
             },
             client: Some(vec![ClientConfig {
                 client_id: "id1".to_string(),
-                wif_key: "env:FS_TEST_CONFIG_WIF".to_string(),
+                wif_key: "env:FS_TEST_CONFIG_WIF".into(),
                 api_key: Some("env:FS_TEST_CONFIG_API_KEY".to_string()),
             }]),
             ..Default::default()
@@ -1215,7 +1226,7 @@ mod tests {
             Some("admin-from-env")
         );
         let client = resolved.client.as_ref().unwrap().first().unwrap();
-        assert_eq!(client.wif_key, "test-wif-value");
+        assert_eq!(client.wif_key.expose(), "test-wif-value");
         assert_eq!(client.api_key.as_deref(), Some("test-api-key"));
     }
 
@@ -1381,7 +1392,7 @@ filename = "./data/dynamic.toml"
         );
         assert_eq!(config.web_interface.admin_api_key, None);
         let client = &config.client.unwrap()[0];
-        assert_eq!(client.wif_key, "in-file-wif");
+        assert_eq!(client.wif_key.expose(), "in-file-wif");
         assert_eq!(client.api_key, None);
     }
 
@@ -1677,18 +1688,62 @@ filename = "./data/dynamic.toml"
             .contains(&"blockchain_interface.rpc_password".to_string()));
     }
 
+    /// CS-785: `main` keeps its config for the life of the process, so the
+    /// keys `load_config` resolved are wiped once the service holds the wallets.
+    /// Only the keys: the ids and api keys are still read afterwards.
+    #[test]
+    fn cs_785_forget_client_keys_wipes_only_the_keys() {
+        let mut config = Config {
+            client: Some(vec![
+                ClientConfig {
+                    client_id: "id1".to_string(),
+                    wif_key: "key-one".into(),
+                    api_key: Some("api-one".to_string()),
+                },
+                ClientConfig {
+                    client_id: "id2".to_string(),
+                    wif_key: "key-two".into(),
+                    api_key: None,
+                },
+            ]),
+            ..Default::default()
+        };
+        config.forget_client_keys();
+        let clients = config.client.as_ref().unwrap();
+        assert!(clients.iter().all(|c| c.wif_key.expose().is_empty()));
+        assert_eq!(clients[0].client_id, "id1");
+        assert_eq!(clients[0].api_key.as_deref(), Some("api-one"));
+        assert_eq!(clients[1].client_id, "id2");
+    }
+
+    /// CS-785: and `main` does call it, once the service is built.
+    #[test]
+    fn cs_785_main_forgets_the_client_keys_once_the_service_is_built() {
+        let main = include_str!("main.rs");
+        let built = main
+            .find("Service::new(&config)")
+            .expect("main builds the service");
+        let forgotten = main
+            .find("config.forget_client_keys();")
+            .expect("main must wipe the client keys");
+        assert!(
+            forgotten > built,
+            "the keys are needed to build the wallets"
+        );
+    }
+
     #[test]
     fn sr_clnt_001_config_supports_multiple_static_clients() {
         let config = Config {
             client: Some(vec![
                 ClientConfig {
                     client_id: "id1".to_string(),
-                    wif_key: "wif1".to_string(),
+                    wif_key: "wif1".into(),
                     api_key: None,
                 },
                 ClientConfig {
                     client_id: "id2".to_string(),
-                    wif_key: "wif2".to_string(),
+                    wif_key: "wif2".into(),
                     api_key: None,
                 },
             ]),

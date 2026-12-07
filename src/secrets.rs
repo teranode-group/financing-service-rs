@@ -1,6 +1,60 @@
-use std::env;
+use std::{env, fmt};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use zeroize::Zeroizing;
 
 pub const ENV_PREFIX: &str = "env:";
+
+/// A client's WIF, or the `env:` reference that names one (CS-785).
+///
+/// Its memory is wiped when it is dropped. That covers each copy: a clone, and
+/// the config `main` holds until `Config::forget_client_keys`. It never shows in
+/// `Debug`, so a `{:?}` of a config or a request prints `Secret(..)`. Read it
+/// with [`Secret::expose`], and only where the value itself is needed. On the
+/// wire and in the dynamic config file it is the plain string, as before.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(value: String) -> Self {
+        Secret(Zeroizing::new(value))
+    }
+
+    /// The value itself. Keep what you derive from it as short-lived as you can.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Secret {
+    fn from(value: String) -> Self {
+        Secret::new(value)
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(value: &str) -> Self {
+        Secret::new(value.to_string())
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+impl Serialize for Secret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.expose())
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Secret::new)
+    }
+}
 
 /// Resolve a config value, substituting `env:VAR_NAME` from the process environment.
 pub fn resolve_secret(value: &str) -> Result<String, String> {
@@ -114,7 +168,7 @@ pub fn plaintext_secret_fields(config: &crate::config::Config) -> Vec<String> {
     }
     if let Some(clients) = &config.client {
         for client in clients {
-            if !is_secret_reference(&client.wif_key) {
+            if !is_secret_reference(client.wif_key.expose()) {
                 fields.push(format!("client.{}.wif_key", client.client_id));
             }
             if client
@@ -132,6 +186,41 @@ pub fn plaintext_secret_fields(config: &crate::config::Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CS-785: a WIF never shows in `Debug`, through a client's config or on
+    /// its own, so a `{:?}` in a log line cannot leak one.
+    #[test]
+    fn cs_785_a_secret_never_shows_in_debug() {
+        let wif = "cTestOnlyNotARealKeyButLongEnoughToSpot";
+        let client = crate::config::ClientConfig {
+            client_id: "c1".to_string(),
+            wif_key: wif.into(),
+            api_key: None,
+        };
+        let shown = format!("{client:?} {client:#?} {:?}", Secret::from(wif));
+        assert!(!shown.contains(wif), "{shown}");
+        assert!(shown.contains("Secret(..)"), "{shown}");
+    }
+
+    /// CS-785: on the wire and in the dynamic config file a secret is still the
+    /// plain string, so existing files and `POST /client` bodies read as before.
+    #[test]
+    fn cs_785_a_secret_is_the_plain_string_on_the_wire_and_on_disk() {
+        let secret: Secret = serde_json::from_str("\"env:FS_X_WIF\"").unwrap();
+        assert_eq!(secret.expose(), "env:FS_X_WIF");
+        assert_eq!(serde_json::to_string(&secret).unwrap(), "\"env:FS_X_WIF\"");
+        let file = toml::to_string(&crate::dynamic_config::FileContents {
+            clients: vec![crate::config::ClientConfig {
+                client_id: "c1".to_string(),
+                wif_key: secret,
+                api_key: None,
+            }],
+        })
+        .unwrap();
+        assert!(file.contains("wif_key = \"env:FS_X_WIF\""), "{file}");
+        let back: crate::dynamic_config::FileContents = toml::from_str(&file).unwrap();
+        assert_eq!(back.clients[0].wif_key.expose(), "env:FS_X_WIF");
+    }
 
     #[test]
     fn resolve_secret_returns_literal_value() {
@@ -165,7 +254,7 @@ mod tests {
             },
             client: Some(vec![crate::config::ClientConfig {
                 client_id: "id1".to_string(),
-                wif_key: "literal-wif".to_string(),
+                wif_key: "literal-wif".into(),
                 api_key: Some("literal-api-key".to_string()),
             }]),
             ..Default::default()

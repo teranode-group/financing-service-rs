@@ -15,6 +15,9 @@ toml = "1.1.6"
 config = "0.15"
 serde_ignored = "0.1"
 serde_json = "1.0.151"
+# Wipes client WIFs from memory when dropped (CS-785). Already in the graph
+# through k256, so this adds no crate.
+zeroize = "1.9"
 tokio = { version = "1.53.1", features = ["full"] }
 chrono = "0.4.45"
 hex = "0.4.3"

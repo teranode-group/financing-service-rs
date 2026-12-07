@@ -94,7 +94,7 @@ pub fn test_config_with_keys(
         },
         client: Some(vec![ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: TEST_WIF.to_string(),
+            wif_key: TEST_WIF.into(),
             api_key: client_api_key.map(str::to_string),
         }]),
         dynamic_config: DynamicConfigConfig {
