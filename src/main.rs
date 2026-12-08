@@ -51,7 +51,7 @@ mod dependency_graph;
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let config_path = config_file();
-    let config = load_config(&config_path).map_err(|e| {
+    let mut config = load_config(&config_path).map_err(|e| {
         eprintln!("Unable to read config: {e}");
         std::io::Error::new(std::io::ErrorKind::InvalidData, e)
     })?;
@@ -69,6 +69,8 @@ async fn main() -> std::io::Result<()> {
         log::error!("Unable to start service: {e}");
         std::io::Error::other(e)
     })?;
+    // The wallets hold the keys now; the config need not (CS-785).
+    config.forget_client_keys();
     // CS-514: on mainnet and testnet, every route that spends needs a key.
     service.check_auth_policy().await.map_err(|e| {
         log::error!("Unable to start service: {e}");

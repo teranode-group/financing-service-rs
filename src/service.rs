@@ -406,7 +406,7 @@ impl Service {
         for client_config in &dynamic_config.contents.clients {
             crate::secrets::warn_plaintext_client_secrets(
                 &client_config.client_id,
-                &client_config.wif_key,
+                client_config.wif_key.expose(),
                 client_config.api_key.as_deref(),
             );
             let resolved = client_config.clone().resolve_secrets()?;
@@ -896,7 +896,7 @@ impl Service {
             .dynamic_config
             .lock()
             .await
-            .accepts_wif(&client_config.wif_key)
+            .accepts_wif(client_config.wif_key.expose())
         {
             return Err(CodedError::new(
                 ErrorCode::InvalidRequest,
@@ -907,7 +907,7 @@ impl Service {
         }
         crate::secrets::warn_plaintext_client_secrets(
             &client_config.client_id,
-            &client_config.wif_key,
+            client_config.wif_key.expose(),
             client_config.api_key.as_deref(),
         );
         // A bad secret reference or an unusable WIF is a problem with the
@@ -2405,7 +2405,7 @@ mod tests {
         service
             .add_client(&ClientConfig {
                 client_id: "id2".to_string(),
-                wif_key: crate::test_support::OTHER_TEST_WIF.to_string(),
+                wif_key: crate::test_support::OTHER_TEST_WIF.into(),
                 api_key: None,
             })
             .await
@@ -2652,7 +2652,7 @@ mod tests {
         service
             .add_client(&ClientConfig {
                 client_id: "client2".to_string(),
-                wif_key: crate::test_support::OTHER_TEST_WIF.to_string(),
+                wif_key: crate::test_support::OTHER_TEST_WIF.into(),
                 api_key: None,
             })
             .await
@@ -4045,7 +4045,7 @@ mod tests {
         service
             .add_client(&ClientConfig {
                 client_id: "added-later".to_string(),
-                wif_key: crate::test_support::OTHER_TEST_WIF.to_string(),
+                wif_key: crate::test_support::OTHER_TEST_WIF.into(),
                 api_key: None,
             })
             .await
@@ -4680,7 +4680,7 @@ mod tests {
             let other = Client::try_new(
                 &ClientConfig {
                     client_id: TEST_CLIENT_ID.to_string(),
-                    wif_key: crate::test_support::OTHER_TEST_WIF.to_string(),
+                    wif_key: crate::test_support::OTHER_TEST_WIF.into(),
                     api_key: None,
                 },
                 &config.blockchain_interface.network,
@@ -4728,7 +4728,7 @@ mod tests {
             Client::try_new(
                 &ClientConfig {
                     client_id: TEST_CLIENT_ID.to_string(),
-                    wif_key: crate::test_support::OTHER_TEST_WIF.to_string(),
+                    wif_key: crate::test_support::OTHER_TEST_WIF.into(),
                     api_key: None,
                 },
                 &config.blockchain_interface.network,
@@ -5218,7 +5218,7 @@ mod tests {
         let added = service
             .add_client(&ClientConfig {
                 client_id: "keyless".to_string(),
-                wif_key: "env:FS_RUNTIME_WIF_KEYLESS".to_string(),
+                wif_key: "env:FS_RUNTIME_WIF_KEYLESS".into(),
                 api_key: None,
             })
             .await
@@ -5305,7 +5305,7 @@ mod tests {
         let error = service
             .add_client(&ClientConfig {
                 client_id: "thief".to_string(),
-                wif_key: TEST_WIF.to_string(),
+                wif_key: TEST_WIF.into(),
                 api_key: Some("mine".to_string()),
             })
             .await
@@ -5326,12 +5326,12 @@ mod tests {
         config.client = Some(vec![
             ClientConfig {
                 client_id: TEST_CLIENT_ID.to_string(),
-                wif_key: TEST_WIF.to_string(),
+                wif_key: TEST_WIF.into(),
                 api_key: None,
             },
             ClientConfig {
                 client_id: "twin".to_string(),
-                wif_key: TEST_WIF.to_string(),
+                wif_key: TEST_WIF.into(),
                 api_key: None,
             },
         ]);
@@ -5355,7 +5355,7 @@ mod tests {
         use crate::broadcaster::woc::WocBroadcaster;
         let mut config = test_config(&unique_dynamic_config_path());
         config.client.as_mut().unwrap()[0].wif_key =
-            crate::test_support::MAPI_TEST_SIGNER_WIF.to_string();
+            crate::test_support::MAPI_TEST_SIGNER_WIF.into();
         let blockchain = test_blockchain_interface(&config).await;
         let broadcaster: Arc<dyn TxBroadcaster> = Arc::new(WocBroadcaster::new(
             Arc::clone(&blockchain),
@@ -5387,7 +5387,7 @@ mod tests {
         let error = service
             .add_client(&ClientConfig {
                 client_id: "mainnet-key".to_string(),
-                wif_key: wif.to_string(),
+                wif_key: wif.into(),
                 api_key: Some("k".to_string()),
             })
             .await

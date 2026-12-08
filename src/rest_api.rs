@@ -55,8 +55,9 @@ pub struct FundingRequest {
 #[derive(Deserialize, Debug)]
 pub struct ClientAddRequest {
     client_id: String,
+    /// A raw key, development only (CS-526): wiped on drop, hidden from `Debug`.
     #[serde(default)]
-    wif: Option<String>,
+    wif: Option<crate::secrets::Secret>,
     #[serde(default)]
     wif_env: Option<String>,
     #[serde(default)]
@@ -73,7 +74,7 @@ impl ClientAddRequest {
             // A literal WIF is stored as given, so an `env:` one would be read
             // as a reference to any variable at all -- the check below,
             // skipped.
-            (Some(wif), None) if wif.starts_with(crate::secrets::ENV_PREFIX) => {
+            (Some(wif), None) if wif.expose().starts_with(crate::secrets::ENV_PREFIX) => {
                 return Err(
                     "wif is a key, not a reference; name a variable with wif_env".to_string(),
                 )
@@ -86,7 +87,7 @@ impl ClientAddRequest {
                         "wif_env must name a variable starting with {wif_env_prefix:?}"
                     ));
                 }
-                secret_reference(&env_var)
+                secret_reference(&env_var).into()
             }
             (Some(_), Some(_)) => {
                 return Err("Provide either wif or wif_env, not both".to_string());
@@ -1485,7 +1486,7 @@ mod tests {
         service
             .add_client(&ClientConfig {
                 client_id: "client2".to_string(),
-                wif_key: OTHER_TEST_WIF.to_string(),
+                wif_key: OTHER_TEST_WIF.into(),
                 api_key: None,
             })
             .await
@@ -2500,12 +2501,12 @@ mod tests {
         config.client = Some(vec![
             ClientConfig {
                 client_id: TEST_CLIENT_ID.to_string(),
-                wif_key: TEST_WIF.to_string(),
+                wif_key: TEST_WIF.into(),
                 api_key: None,
             },
             ClientConfig {
                 client_id: "client2".to_string(),
-                wif_key: OTHER_TEST_WIF.to_string(),
+                wif_key: OTHER_TEST_WIF.into(),
                 api_key: None,
             },
         ]);
@@ -2567,7 +2568,7 @@ mod tests {
         service
             .add_client(&ClientConfig {
                 client_id: "runtime".to_string(),
-                wif_key: OTHER_TEST_WIF.to_string(),
+                wif_key: OTHER_TEST_WIF.into(),
                 api_key: Some("runtime-key".to_string()),
             })
             .await

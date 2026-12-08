@@ -946,6 +946,7 @@ dependencies = [
  "uls-client",
  "uls-core",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

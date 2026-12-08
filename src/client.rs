@@ -500,7 +500,7 @@ impl Client {
     /// A client funding from `config`'s key on `network`, the configured
     /// `blockchain_interface.network`, which the key must be for (CS-634).
     pub fn try_new(config: &ClientConfig, network: &str) -> Result<Self, String> {
-        let wallet = Wallet::from_wif(&config.wif_key).map_err(|_| {
+        let wallet = Wallet::from_wif(config.wif_key.expose()).map_err(|_| {
             format!(
                 r#"wif_key is not a valid WIF key (client_id = "{}")."#,
                 config.client_id
@@ -2200,7 +2200,7 @@ mod tests {
     async fn test_invalid_wif_key() {
         let client_config = ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: "EGa6cZHpfLZmUzXbkvq72s15rbiUonkrQAhDU4FG".to_string(),
+            wif_key: "EGa6cZHpfLZmUzXbkvq72s15rbiUonkrQAhDU4FG".into(),
             api_key: None,
         };
         assert!(Client::try_new(&client_config, "regtest").is_err());
@@ -2210,7 +2210,7 @@ mod tests {
     async fn test_create_funding_tx_no_utxo() {
         let client_config = ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: crate::test_support::TEST_WIF.to_string(),
+            wif_key: crate::test_support::TEST_WIF.into(),
             api_key: None,
         };
         let mut client = Client::try_new(&client_config, "regtest").unwrap();
@@ -2232,7 +2232,7 @@ mod tests {
 
         let client_config = ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: crate::test_support::TEST_WIF.to_string(),
+            wif_key: crate::test_support::TEST_WIF.into(),
             api_key: None,
         };
         let mut client = Client::try_new(&client_config, "regtest").unwrap();
@@ -2428,7 +2428,7 @@ mod tests {
     fn client_holding(unspent: Utxo) -> Client {
         let client_config = ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: crate::test_support::TEST_WIF.to_string(),
+            wif_key: crate::test_support::TEST_WIF.into(),
             api_key: None,
         };
         let mut client = Client::try_new(&client_config, "regtest").unwrap();
@@ -4719,7 +4719,7 @@ mod tests {
         use crate::test_support::{MAPI_TEST_SIGNER_WIF as MAINNET_WIF, TEST_WIF};
         let client = |wif: &str| ClientConfig {
             client_id: TEST_CLIENT_ID.to_string(),
-            wif_key: wif.to_string(),
+            wif_key: wif.into(),
             api_key: None,
         };
         for (wif, network) in [

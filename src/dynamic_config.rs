@@ -161,7 +161,7 @@ mod tests {
     fn client(id: &str) -> ClientConfig {
         ClientConfig {
             client_id: id.to_string(),
-            wif_key: format!("env:FS_{}_WIF", id.to_uppercase()),
+            wif_key: format!("env:FS_{}_WIF", id.to_uppercase()).into(),
             api_key: None,
         }
     }
@@ -279,7 +279,7 @@ mod tests {
         let (path, mut dynamic_config) = temp_dynamic_config();
         let client = ClientConfig {
             client_id: "runtime-client".to_string(),
-            wif_key: "env:FS_RUNTIME_WIF".to_string(),
+            wif_key: "env:FS_RUNTIME_WIF".into(),
             api_key: Some("env:FS_RUNTIME_API_KEY".to_string()),
         };
         dynamic_config.add(&client).unwrap();
@@ -294,7 +294,7 @@ mod tests {
         let (path, mut dynamic_config) = temp_dynamic_config();
         let client = ClientConfig {
             client_id: "to-remove".to_string(),
-            wif_key: "env:FS_REMOVE_WIF".to_string(),
+            wif_key: "env:FS_REMOVE_WIF".into(),
             api_key: None,
         };
         dynamic_config.add(&client).unwrap();
