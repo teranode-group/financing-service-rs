@@ -100,38 +100,121 @@ jobs:
   # version bump: a vX.Y.Z tag, once `build` has passed. Pull requests and
   # pushes to main build no image, so a change that breaks the Dockerfile shows
   # at the next release, or in a local `./build.sh`. Tagged :X.Y.Z, :latest and
-  # :sha-<commit>; the OCI labels name the source repository and commit.
+  # :sha-<commit>, for amd64 and arm64; the OCI labels name the source
+  # repository and commit. The image jobs hold the workflow's only write
+  # permission (SR-SEC-028), and run on release tags alone.
+  #
+  # Each platform builds natively on its own runner, in parallel, and pushes
+  # its image by digest alone; `image-manifest` then puts the two digests
+  # under the tags. arm64 used to build on the amd64 runner under QEMU, which
+  # took an hour or more (CS-787).
+  #
+  # A pre-release tag (v1.2.3-anything) runs the same pipeline but is never
+  # tagged :latest, so a throwaway tag such as v1.2.3-ci.1 can test a change
+  # to this job without touching what consumers pull.
   image:
-    name: container image
+    name: container image (${{ matrix.arch }})
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-26.04
-    # amd64 and arm64, arm64 under QEMU: several times slower.
-    timeout-minutes: 180
-    # The one write permission in this workflow (SR-SEC-028), and only this
-    # job's, which runs on release tags alone.
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-26.04
+          # GitHub's hosted arm64 runner. 24.04, the arm64 image other
+          # teranode-group repos already run on; the build itself runs in the
+          # Dockerfile's own base images, so the host release does not reach it.
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A cold release build, natively: minutes, not the hours QEMU took.
+    timeout-minutes: 45
     permissions:
-      contents: read  # for actions/checkout
-      packages: write  # to push to ghcr.io
+      contents: read   # for actions/checkout
+      packages: write  # to push to ghcr.io; this job runs on release tags alone
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    # The Dockerfile fetches uls-client as `build` does, through the agent:
-    # its build step mounts it with `--mount=type=ssh`, and build-push-action
-    # forwards it with `ssh: default`. The key reaches that one RUN, never a
-    # layer.
+
+    # The image build fetches uls-client through the agent: the Dockerfile's
+    # build step mounts it with `--mount=type=ssh`, and build-push-action
+    # forwards it with `ssh: default`. The key reaches the one RUN that
+    # builds, never a layer.
     - name: Load the mapi-lite deploy key into ssh-agent
       uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
       with:
         ssh-private-key: ${{ secrets.MAPI_LITE_DEPLOY_KEY }}
-    # amd64 and arm64, as multi-build.sh publishes. arm64 is emulated.
-    - name: Set up QEMU for arm64
-      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      with:
-        platforms: arm64
+
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-    - name: Image tags and labels
+
+    # Labels only: the tags go on in image-manifest.
+    - name: Image labels
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      with:
+        images: ghcr.io/${{ github.repository }}
+
+    - name: Log in to ghcr.io
+      uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    # Pushed by digest, with no tag: nothing can pull it by name until
+    # image-manifest has both platforms.
+    - name: Build and push by digest
+      id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        ssh: default
+        platforms: ${{ matrix.platform }}
+        labels: ${{ steps.meta.outputs.labels }}
+        outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+        # One cache per platform, or each run would evict the other's layers.
+        cache-from: type=gha,scope=image-${{ matrix.arch }}
+        cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+
+    - name: Save the digest
+      env:
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/digests"
+        touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: digest-${{ matrix.arch }}
+        path: ${{ runner.temp }}/digests/*
+        if-no-files-found: error
+        retention-days: 1
+
+  # Puts both platforms' digests under :X.Y.Z, :sha-<commit> and, for a
+  # release that is not a pre-release, :latest. Only after both have built, so
+  # a tag never names a one-platform image.
+  image-manifest:
+    name: container image (manifest)
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      packages: write  # to push the manifest to ghcr.io
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        path: ${{ runner.temp }}/digests
+        pattern: digest-*
+        merge-multiple: true
+
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Image tags
       id: meta
       uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
       with:
@@ -140,21 +223,36 @@ jobs:
         tags: |
           type=sha
           type=semver,pattern={{version}}
-          type=raw,value=latest
+          type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
     - name: Log in to ghcr.io
       uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Build and push
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        ssh: default
-        platforms: linux/amd64,linux/arm64
-        push: true
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
+
+    - name: Tag both platforms
+      working-directory: ${{ runner.temp }}/digests
+      env:
+        IMAGE: ghcr.io/${{ github.repository }}
+        TAGS: ${{ steps.meta.outputs.tags }}
+      run: |
+        set -euo pipefail
+        digests=(*)
+        [ "${#digests[@]}" = 2 ] || { echo "::error::expected 2 platform digests, found ${#digests[@]}"; exit 1; }
+        args=()
+        while IFS= read -r t; do [ -n "$t" ] && args+=(-t "$t"); done <<< "$TAGS"
+        for d in "${digests[@]}"; do args+=("$IMAGE@sha256:$d"); done
+        docker buildx imagetools create "${args[@]}"
+
+    - name: Check both platforms are under the tags
+      env:
+        IMAGE: ghcr.io/${{ github.repository }}
+        VERSION: ${{ steps.meta.outputs.version }}
+      run: |
+        set -euo pipefail
+        docker buildx imagetools inspect "$IMAGE:$VERSION"
+        platforms=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' \
+          | jq -r '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort | join(",")')
+        [ "$platforms" = "amd64,arm64" ] || { echo "::error::$IMAGE:$VERSION has platforms '$platforms'"; exit 1; }
