@@ -109,7 +109,7 @@ curl http://127.0.0.1:8080/status
 
 ```json
 {
-    "version": "6.3.0",
+    "version": "6.3.1",
     "blockchain_status": "Connected",
     "blockchain_update_time": "2024-11-05 14:42:29",
     "broadcaster": "woc",
