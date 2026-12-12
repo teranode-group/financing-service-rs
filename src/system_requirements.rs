@@ -494,17 +494,37 @@ mod tests {
             "the workflow must default the token to no permissions"
         );
         assert!(workflow.contains("contents: read"));
-        // The one write permission is the image job's `packages: write`, to
-        // push to ghcr.io (CS-606); no other job, and nothing else, writes.
-        let writes: Vec<&str> = workflow
+        // The only write permission is `packages: write`, to push to ghcr.io
+        // (CS-606), held by the two image jobs: `image`, which builds and
+        // pushes each platform, and `image-manifest`, which tags them
+        // (CS-787). No other job, and nothing else, writes.
+        let writes: Vec<(usize, &str)> = workflow
             .lines()
-            .map(|l| l.split(" #").next().unwrap().trim())
-            .filter(|l| l.ends_with(": write") || *l == "permissions: write-all")
+            .enumerate()
+            .map(|(n, l)| (n, l.split(" #").next().unwrap().trim()))
+            .filter(|(_, l)| l.ends_with(": write") || *l == "permissions: write-all")
             .collect();
-        assert_eq!(writes, ["packages: write"], "only the image job writes");
-        let image = workflow.find("\n  image:\n").expect("the image job");
-        let packages = workflow.find("packages: write").unwrap();
-        assert!(packages > image, "packages: write belongs to the image job");
+        assert_eq!(
+            writes.iter().map(|(_, l)| *l).collect::<Vec<_>>(),
+            ["packages: write", "packages: write"],
+            "only the image jobs write"
+        );
+        let line_of = |job: &str| {
+            workflow
+                .lines()
+                .position(|l| l == job)
+                .unwrap_or_else(|| panic!("no {job} job"))
+        };
+        let (image, manifest) = (line_of("  image:"), line_of("  image-manifest:"));
+        assert!(image < manifest, "image-manifest follows image");
+        assert!(
+            writes[0].0 > image && writes[0].0 < manifest,
+            "the first packages: write belongs to the image job"
+        );
+        assert!(
+            writes[1].0 > manifest,
+            "the second packages: write belongs to image-manifest"
+        );
         assert!(
             !workflow.contains("persist-credentials: true"),
             "no checkout keeps the token"
@@ -513,17 +533,23 @@ mod tests {
     }
 
     /// The image is built and pushed for a version bump only: a `vX.Y.Z`
-    /// tag, never a pull request or a push to a branch (CS-606).
+    /// tag, never a pull request or a push to a branch (CS-606). Both image
+    /// jobs say so, the per-platform builds and the tagging (CS-787).
     #[test]
     fn sr_sec_028_the_image_job_runs_on_release_tags_only() {
         let workflow = workflow();
-        let image = &workflow[workflow.find("\n  image:\n").expect("the image job")..];
-        let condition = image
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("if:"))
-            .expect("the image job's condition");
-        assert_eq!(condition, "if: startsWith(github.ref, 'refs/tags/v')");
+        for job in ["\n  image:\n", "\n  image-manifest:\n"] {
+            let at = workflow.find(job).unwrap_or_else(|| panic!("no{job}job"));
+            let condition = workflow[at..]
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("if:"))
+                .expect("the job's condition");
+            assert_eq!(
+                condition, "if: startsWith(github.ref, 'refs/tags/v')",
+                "{job}"
+            );
+        }
     }
 
     /// The audit installer is third-party code: it runs before the deploy
