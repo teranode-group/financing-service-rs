@@ -495,9 +495,23 @@ fn key_network_mismatch(client_id: &str, key: Network, network: &str) -> Option<
     ))
 }
 
+/// Why an uncompressed WIF cannot be a client's key (CS-792). Before chain-gang
+/// 0.15, `Wallet` gave an uncompressed WIF the compressed key's address, so
+/// that is where this service funded from and where the client's coins are.
+/// From 0.15 it gives the uncompressed key's own address, a different one: the
+/// wallet would read empty and every funding fail, with the coins stranded
+/// where they were. The compressed WIF of the same key gives the address the
+/// service always used. Names the client, never the key.
+fn uncompressed_key(client_id: &str) -> String {
+    format!(
+        r#"wif_key is an uncompressed WIF (client_id = "{client_id}"). Use the compressed WIF of the same key, which starts with K or L on mainnet and c on a test network: that is the address this service has always funded from. The uncompressed WIF now names a different address, which would read empty."#
+    )
+}
+
 impl Client {
     /// A client funding from `config`'s key on `network`, the configured
     /// `blockchain_interface.network`, which the key must be for (CS-634).
+    /// The WIF must be a compressed one (CS-792).
     pub fn try_new(config: &ClientConfig, network: &str) -> Result<Self, String> {
         let wallet = Wallet::from_wif(config.wif_key.expose()).map_err(|_| {
             format!(
@@ -507,6 +521,9 @@ impl Client {
         })?;
         if let Some(why) = key_network_mismatch(&config.client_id, wallet.network, network) {
             return Err(why);
+        }
+        if !wallet.compressed {
+            return Err(uncompressed_key(&config.client_id));
         }
         let address = wallet.get_address().map_err(|_| {
             format!(
@@ -4744,5 +4761,41 @@ mod tests {
                 "{network}"
             );
         }
+    }
+
+    /// CS-792: an uncompressed WIF is refused on every network. chain-gang 0.15
+    /// moved it from the compressed key's address, where this service funded
+    /// from, to the uncompressed one. The compressed WIF of the same key keeps
+    /// the old address. The refusal names the client and no part of the key.
+    #[test]
+    fn cs_792_an_uncompressed_wif_is_refused() {
+        use crate::test_support::{
+            MAPI_TEST_SIGNER_WIF, UNCOMPRESSED_MAINNET_WIF, UNCOMPRESSED_TEST_WIF,
+        };
+        let client = |wif: &str| ClientConfig {
+            client_id: TEST_CLIENT_ID.to_string(),
+            wif_key: wif.into(),
+            api_key: None,
+        };
+        for (wif, network) in [
+            (UNCOMPRESSED_MAINNET_WIF, "mainnet"),
+            (UNCOMPRESSED_TEST_WIF, "testnet"),
+            (UNCOMPRESSED_TEST_WIF, "regtest"),
+            (UNCOMPRESSED_TEST_WIF, "stn"),
+        ] {
+            let Err(error) = Client::try_new(&client(wif), network) else {
+                panic!("{network} took an uncompressed WIF");
+            };
+            assert!(error.contains("uncompressed WIF"), "{error}");
+            assert!(error.contains(TEST_CLIENT_ID), "{error}");
+            assert!(!error.contains(&wif[..8]), "{error}");
+        }
+        // The compressed WIF of the same key (private key 1) is accepted, at
+        // the address 0.13 gave the uncompressed one.
+        let compressed = Client::try_new(&client(MAPI_TEST_SIGNER_WIF), "mainnet").unwrap();
+        assert_eq!(
+            compressed.get_address(),
+            "1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+        );
     }
 }

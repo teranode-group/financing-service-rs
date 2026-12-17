@@ -36,6 +36,11 @@ pub const TEST_ADDRESS: &str = "n1jaAsKZfE6kufLy5DAtAyQ1RzGXwMeNAF";
 /// share one (CS-521). Private key 2, as throwaway as `MAPI_TEST_SIGNER_WIF`'s
 /// key 1; testnet, compressed.
 pub const OTHER_TEST_WIF: &str = "cMahea7zqjxrtgAbB7LSGbcQUr1uX1ojuat9jZodMN87K7XCyj5v";
+/// Private key 1 as uncompressed WIFs (CS-792), which a client may not use.
+/// chain-gang 0.13 gave both the compressed key's address; 0.15 and later give
+/// the uncompressed key's.
+pub const UNCOMPRESSED_MAINNET_WIF: &str = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf";
+pub const UNCOMPRESSED_TEST_WIF: &str = "91avARGdfge8E4tZfYLoxeJ5sGBdNJQH4kvjJoQFacbgwmaKkrx";
 pub const OTHER_TEST_ADDRESS: &str = "mg8Jz5776UdyiYcBb9Z873NTozEiADRW5H";
 pub const LOCKING_SCRIPT_HEX: &str = "76a914ddc574807c3035ab43553a22c0b9df1f55737fae88ac";
 

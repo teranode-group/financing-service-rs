@@ -22,6 +22,9 @@ tokio = { version = "1.53.1", features = ["full"] }
 chrono = "0.4.45"
 hex = "0.4.3"
 async-trait = "0.1.92"
+# 0.16 (CS-792): from 0.15 an uncompressed WIF gives its own address, not the
+# compressed key's, so Client::try_new refuses one (SR-CFG-013). FS calls no
+# Tx::validate, so the validation changes of 0.14 to 0.16 do not reach it.
 chain-gang = { version = "0.16.0", features = ["interface"] }
 # No `max_level_*` or `release_max_level_*` features: Cargo merges them across
 # the dependency graph, and `release_max_level_warn` compiled every level below
