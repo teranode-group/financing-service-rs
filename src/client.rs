@@ -1,5 +1,4 @@
 // use bitcoin::{secp256k1::Secp256k1, util::key::PrivateKey, Address, PublicKey};
-// use k256::ecdsa::{SigningKey, VerifyingKey};
 
 use chain_gang::{
     interface::blockchain_interface::UNCONFIRMED_HEIGHT,
