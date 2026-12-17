@@ -55,7 +55,8 @@ actix-governor = "0.10.0"
 # public key starts 05 no longer verifies (CS-792).
 # TEMPORARY until mapi-rs tags v0.13.0: both revs below name mapi-rs#166's
 # head commit. Repin them to the tagged commit before merging.
-# Before that, the commit tagged v0.12.3, on chain-gang 0.13. It holds
+# The pin before this one was the commit tagged v0.12.3, on chain-gang 0.13.
+# The pins so far hold
 # CS-698: every request uls-client sends carries the current span's
 # `traceparent`, first taken from the untagged commit ffb96ff (CS-700). v0.6.0 publishes the nodes' network in /ready (CS-624);
 # v0.6.1 reports a 4xx after a landed attempt as an unknown outcome (CS-637);

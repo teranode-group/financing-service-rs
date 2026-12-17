@@ -5376,32 +5376,56 @@ mod tests {
         assert!(err.contains(TEST_CLIENT_ID), "{err}");
     }
 
-    /// CS-792: a configured client with an uncompressed WIF stops startup,
-    /// naming it, and `POST /client` refuses one as the caller's mistake,
-    /// adding nothing.
+    /// CS-792: a configured or stored client with an uncompressed WIF stops
+    /// startup, naming it, and `POST /client` refuses one as the caller's
+    /// mistake, adding nothing.
     #[tokio::test]
     async fn cs_792_an_uncompressed_wif_stops_startup_and_post_client() {
         use crate::broadcaster::woc::WocBroadcaster;
+        use crate::dynamic_config::DynamicConfig;
         use crate::test_support::UNCOMPRESSED_TEST_WIF;
+        async fn startup_error(config: &Config) -> String {
+            let blockchain = test_blockchain_interface(config).await;
+            let broadcaster: Arc<dyn TxBroadcaster> = Arc::new(WocBroadcaster::new(
+                Arc::clone(&blockchain),
+                &config.blockchain_interface.interface_type,
+            ));
+            Service::build(
+                config,
+                Backend {
+                    interface: blockchain,
+                    address_watcher: None,
+                },
+                broadcaster,
+            )
+            .err()
+            .expect("startup must fail")
+        }
+
+        // In the config file.
         let mut config = test_config(&unique_dynamic_config_path());
         config.client.as_mut().unwrap()[0].wif_key = UNCOMPRESSED_TEST_WIF.into();
-        let blockchain = test_blockchain_interface(&config).await;
-        let broadcaster: Arc<dyn TxBroadcaster> = Arc::new(WocBroadcaster::new(
-            Arc::clone(&blockchain),
-            &config.blockchain_interface.interface_type,
-        ));
-        let err = Service::build(
-            &config,
-            Backend {
-                interface: blockchain,
-                address_watcher: None,
-            },
-            broadcaster,
-        )
-        .err()
-        .expect("startup must fail");
+        let err = startup_error(&config).await;
         assert!(err.contains("uncompressed WIF"), "{err}");
         assert!(err.contains(TEST_CLIENT_ID), "{err}");
+        assert!(!err.contains(&UNCOMPRESSED_TEST_WIF[..8]), "{err}");
+
+        // Stored by an earlier `POST /client`, which loads through its own
+        // path at startup.
+        let mut config = test_config(&unique_dynamic_config_path());
+        config.dynamic_config.allow_plaintext_wif = true;
+        DynamicConfig::new(&config)
+            .unwrap()
+            .add(&ClientConfig {
+                client_id: "stored-uncompressed".to_string(),
+                wif_key: UNCOMPRESSED_TEST_WIF.into(),
+                api_key: Some("k".to_string()),
+            })
+            .unwrap();
+        let err = startup_error(&config).await;
+        assert!(err.contains("uncompressed WIF"), "{err}");
+        assert!(err.contains("stored-uncompressed"), "{err}");
+        assert!(!err.contains(&UNCOMPRESSED_TEST_WIF[..8]), "{err}");
 
         let config = test_config(&unique_dynamic_config_path());
         let blockchain = test_blockchain_interface(&config).await;
