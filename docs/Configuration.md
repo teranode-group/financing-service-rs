@@ -677,10 +677,10 @@ Dynamic clients added via `POST /client` use `wif_env` and can use `api_key_env`
 The service resolves each client's WIF at startup, or when the client is added, and builds that client's wallet from it (CS-785):
 
 * **The wallet** holds the key as a signing key, which wipes itself from memory when dropped.
+* **chain-gang's copies** are wiped too, from chain-gang 0.16 (CS-789, CS-792): the bytes it decodes from the WIF, and the copy of the key it makes for each signature.
 * **The resolved WIF text** is wiped from memory when dropped, wherever the service copies it. The static clients' copies in the loaded configuration are wiped as soon as the wallets are built, rather than kept for the life of the process.
 * **`Debug` output** never shows a WIF. It prints `Secret(..)`.
 
 Not covered:
 
-* **chain-gang's copies:** the bytes it decodes from the WIF, and a copy of the key it makes for each signature. FS does not control those.
 * **`env:` references:** a referenced variable stays in the process environment, by design.

@@ -76,8 +76,8 @@ actix-governor = "0.10.0"
 # broadcaster::mapi::tests::cs_700_uls_client_sees_this_services_spans
 # is what catches it.
 # See docs/Dependencies.md before changing it.
-uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "9187b51d0b988eeaa8c08e6e5f29f96c8075a746" }
-uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "9187b51d0b988eeaa8c08e6e5f29f96c8075a746" }
+uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "40dd6d65c6154d41e7cd0ce94160d8cf1babd706" }
+uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "40dd6d65c6154d41e7cd0ce94160d8cf1babd706" }
 # For the HTTP client the mapi-lite chain reader (mapi_lite_interface) hands
 # uls-client; the broadcaster uses uls-client's own timeouts (v0.5.0). Same
 # major.minor as mapi-lite's so one reqwest resolves; its TLS backend is
