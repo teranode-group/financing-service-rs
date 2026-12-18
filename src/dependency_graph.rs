@@ -57,9 +57,14 @@ mod tests {
         manifest.lines().find(|raw| {
             let line = raw.split('#').next().unwrap_or("").trim();
             let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            let key = compact.starts_with("k256=") || compact.starts_with("k256.");
-            let table = compact.starts_with('[') && compact.ends_with(".k256]");
-            let renamed = compact.contains("package=\"k256\"");
+            // TOML lets a key be quoted, "k256" or 'k256'.
+            let unquoted = compact
+                .replace("\"k256\"", "k256")
+                .replace("'k256'", "k256");
+            let key = unquoted.starts_with("k256=") || unquoted.starts_with("k256.");
+            let table = unquoted.starts_with('[') && unquoted.ends_with(".k256]");
+            let renamed =
+                compact.contains("package=\"k256\"") || compact.contains("package='k256'");
             key || table || renamed
         })
     }
@@ -90,6 +95,11 @@ mod tests {
             "[dev-dependencies.k256]\nversion = \"0.14\"",
             "[target.'cfg(unix)'.dependencies.k256]\nversion = \"0.14\"",
             "ecdsa = { package = \"k256\", version = \"0.14\" }",
+            "\"k256\" = \"0.14\"",
+            "'k256' = \"0.14\"",
+            "\"k256\".workspace = true",
+            "[dependencies.\"k256\"]\nversion = \"0.14\"",
+            "ecdsa = { package = 'k256', version = \"0.14\" }",
         ] {
             assert!(names_k256(declared).is_some(), "missed: {declared}");
         }
@@ -98,6 +108,7 @@ mod tests {
             "zeroize = \"1.9\"  # in the graph through k256",
             "[dependencies]\nk2567 = \"1\"",
             "[dependencies.k2567]",
+            "\"k2567\" = \"1\"",
             "",
         ] {
             assert!(names_k256(clean).is_none(), "false match: {clean}");
