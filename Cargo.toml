@@ -22,10 +22,12 @@ tokio = { version = "1.53.1", features = ["full"] }
 chrono = "0.4.45"
 hex = "0.4.3"
 async-trait = "0.1.92"
-# 0.16 (CS-792): from 0.15 an uncompressed WIF gives its own address, not the
+# 0.17 (CS-792): from 0.15 an uncompressed WIF gives its own address, not the
 # compressed key's, so Client::try_new refuses one (SR-CFG-013). FS calls no
-# Tx::validate, so the validation changes of 0.14 to 0.16 do not reach it.
-chain-gang = { version = "0.16.0", features = ["interface"] }
+# Tx::validate, so the validation changes of 0.14 to 0.17 do not reach it.
+# 0.17 also returns secrets wrapped in Zeroizing (chain-gang #345), but FS
+# calls none of those functions, and its `interface` module is unchanged.
+chain-gang = { version = "0.17.0", features = ["interface"] }
 # No `max_level_*` or `release_max_level_*` features: Cargo merges them across
 # the dependency graph, and `release_max_level_warn` compiled every level below
 # `warn` out of the release build the Docker image runs, whatever the configured
@@ -48,7 +50,7 @@ actix-governor = "0.10.0"
 # to the system git). They MUST name the same rev, and that rev's chain-gang
 # requirement must be satisfiable by the chain-gang line above, or the graph
 # carries two chain-gangs and their types stop unifying. This is the commit
-# tagged v0.13.0 (CS-790), on chain-gang 0.16 -- pinned by rev, which unlike a
+# tagged v0.13.0 (CS-790), on chain-gang 0.17 -- pinned by rev, which unlike a
 # tag cannot move -- the same mapi-rs release teranode-event-rs pins. Its
 # uls-core signs and verifies envelopes through chain-gang's util::ecdsa, with
 # no k256 of its own; signatures are byte-identical, and an envelope whose
@@ -76,8 +78,8 @@ actix-governor = "0.10.0"
 # broadcaster::mapi::tests::cs_700_uls_client_sees_this_services_spans
 # is what catches it.
 # See docs/Dependencies.md before changing it.
-uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "40dd6d65c6154d41e7cd0ce94160d8cf1babd706" }
-uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "40dd6d65c6154d41e7cd0ce94160d8cf1babd706" }
+uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "25df2f501efb2f68cd57b2bec9cd5de2726f3ab9" }
+uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "25df2f501efb2f68cd57b2bec9cd5de2726f3ab9" }
 # For the HTTP client the mapi-lite chain reader (mapi_lite_interface) hands
 # uls-client; the broadcaster uses uls-client's own timeouts (v0.5.0). Same
 # major.minor as mapi-lite's so one reqwest resolves; its TLS backend is
