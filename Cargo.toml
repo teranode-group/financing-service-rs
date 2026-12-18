@@ -16,13 +16,18 @@ config = "0.15"
 serde_ignored = "0.1"
 serde_json = "1.0.151"
 # Wipes client WIFs from memory when dropped (CS-785). Already in the graph
-# through k256, so this adds no crate.
+# through chain-gang, so this adds no crate.
 zeroize = "1.9"
 tokio = { version = "1.53.1", features = ["full"] }
 chrono = "0.4.45"
 hex = "0.4.3"
 async-trait = "0.1.92"
-chain-gang = { version = "0.13.2", features = ["interface"] }
+# 0.17 (CS-792): from 0.15 an uncompressed WIF gives its own address, not the
+# compressed key's, so Client::try_new refuses one (SR-CFG-013). FS calls no
+# Tx::validate, so the validation changes of 0.14 to 0.17 do not reach it.
+# 0.17 also returns secrets wrapped in Zeroizing (chain-gang #345), but FS
+# calls none of those functions, and its `interface` module is unchanged.
+chain-gang = { version = "0.17.0", features = ["interface"] }
 # No `max_level_*` or `release_max_level_*` features: Cargo merges them across
 # the dependency graph, and `release_max_level_warn` compiled every level below
 # `warn` out of the release build the Docker image runs, whatever the configured
@@ -45,8 +50,15 @@ actix-governor = "0.10.0"
 # to the system git). They MUST name the same rev, and that rev's chain-gang
 # requirement must be satisfiable by the chain-gang line above, or the graph
 # carries two chain-gangs and their types stop unifying. This is the commit
-# tagged v0.12.3, on chain-gang 0.13 -- pinned by rev, which unlike a tag cannot
-# move -- the same mapi-rs release teranode-event-rs pins. It holds
+# tagged v0.13.0 (CS-790), on chain-gang 0.17 -- pinned by rev, which unlike a
+# tag cannot move -- the same mapi-rs release teranode-event-rs pins. Its
+# uls-core signs and verifies envelopes through chain-gang's util::ecdsa, with
+# no k256 of its own; signatures are byte-identical, and an envelope whose
+# public key starts 05 no longer verifies (CS-792).
+# TEMPORARY until mapi-rs tags v0.13.0: both revs below name mapi-rs#166's
+# head commit. Repin them to the tagged commit before merging.
+# The pin before this one was the commit tagged v0.12.3, on chain-gang 0.13.
+# The pins so far hold
 # CS-698: every request uls-client sends carries the current span's
 # `traceparent`, first taken from the untagged commit ffb96ff (CS-700). v0.6.0 publishes the nodes' network in /ready (CS-624);
 # v0.6.1 reports a 4xx after a landed attempt as an unknown outcome (CS-637);
@@ -66,8 +78,8 @@ actix-governor = "0.10.0"
 # broadcaster::mapi::tests::cs_700_uls_client_sees_this_services_spans
 # is what catches it.
 # See docs/Dependencies.md before changing it.
-uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "3f0a9c7f02bdfc0329d2c6146d8a679bad2031eb" }
-uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "3f0a9c7f02bdfc0329d2c6146d8a679bad2031eb" }
+uls-client = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "25df2f501efb2f68cd57b2bec9cd5de2726f3ab9" }
+uls-core = { git = "ssh://git@github.com/teranode-group/mapi-rs.git", rev = "25df2f501efb2f68cd57b2bec9cd5de2726f3ab9" }
 # For the HTTP client the mapi-lite chain reader (mapi_lite_interface) hands
 # uls-client; the broadcaster uses uls-client's own timeouts (v0.5.0). Same
 # major.minor as mapi-lite's so one reqwest resolves; its TLS backend is

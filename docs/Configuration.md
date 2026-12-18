@@ -623,7 +623,7 @@ api_key = "your-client-secret"
 ```
 
 * `client_id` — identifier used in API requests
-* `wif_key` — WIF private key for the client's funding wallet. It must be a key for `blockchain_interface.network` (CS-634): a mainnet key on mainnet, a test-network key on testnet, regtest or STN, which share a WIF version. A key for the other network stops startup, naming the client and both networks, and `POST /client` refuses one with HTTP 400 `invalid_request`. Its address would be on the other network, so its wallet would read empty and every funding would fail.
+* `wif_key` — WIF private key for the client's funding wallet. It must be a key for `blockchain_interface.network` (CS-634): a mainnet key on mainnet, a test-network key on testnet, regtest or STN, which share a WIF version. A key for the other network stops startup, naming the client and both networks, and `POST /client` refuses one with HTTP 400 `invalid_request`. Its address would be on the other network, so its wallet would read empty and every funding would fail. It must also be a **compressed** WIF (`K` or `L` on mainnet, `c` on a test network; CS-792). An uncompressed one (`5` or `9`) stops startup the same way, and `POST /client` refuses it with 400 `invalid_request`. Until chain-gang 0.15 an uncompressed WIF gave the compressed key's address, so that is where this service funded from; it now gives a different address, which would read empty. Convert it to the compressed WIF of the same key, which keeps the address.
 * `api_key` — optional shared secret for this client's API endpoints
 
 When `api_key` is set for a client, requests for that client must include either `Authorization: Bearer <api_key>` (the scheme in any case, `bearer` too: CS-663) or `X-API-Key: <api_key>`. A request carrying both is judged on the Bearer key alone, so a proxy that adds its own `Authorization: Bearer` header, in any case, replaces the caller's `X-API-Key`. Clients without an `api_key` remain unauthenticated; restrict them via network isolation. The service logs a warning at startup listing clients without an `api_key`.
@@ -677,10 +677,10 @@ Dynamic clients added via `POST /client` use `wif_env` and can use `api_key_env`
 The service resolves each client's WIF at startup, or when the client is added, and builds that client's wallet from it (CS-785):
 
 * **The wallet** holds the key as a signing key, which wipes itself from memory when dropped.
+* **chain-gang's copies** are wiped too, from chain-gang 0.16 (CS-789, CS-792): the bytes it decodes from the WIF, and the copy of the key it makes for each signature.
 * **The resolved WIF text** is wiped from memory when dropped, wherever the service copies it. The static clients' copies in the loaded configuration are wiped as soon as the wallets are built, rather than kept for the life of the process.
 * **`Debug` output** never shows a WIF. It prints `Secret(..)`.
 
 Not covered:
 
-* **chain-gang's copies:** the bytes it decodes from the WIF, and a copy of the key it makes for each signature. FS does not control those.
 * **`env:` references:** a referenced variable stays in the process environment, by design.

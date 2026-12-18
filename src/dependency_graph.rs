@@ -49,6 +49,72 @@ mod tests {
         );
     }
 
+    /// The first line of a manifest that declares `k256` as a dependency, in
+    /// any form Cargo accepts: `k256 = ...`, `k256.workspace = true`, a
+    /// `[dependencies.k256]` table (under any target or kind), or a renamed
+    /// `name = { package = "k256" }`. Comments are skipped.
+    fn names_k256(manifest: &str) -> Option<&str> {
+        manifest.lines().find(|raw| {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            // TOML lets a key be quoted, "k256" or 'k256'.
+            let unquoted = compact
+                .replace("\"k256\"", "k256")
+                .replace("'k256'", "k256");
+            let key = unquoted.starts_with("k256=") || unquoted.starts_with("k256.");
+            let table = unquoted.starts_with('[') && unquoted.ends_with(".k256]");
+            let renamed =
+                compact.contains("package=\"k256\"") || compact.contains("package='k256'");
+            key || table || renamed
+        })
+    }
+
+    #[test]
+    fn no_direct_k256() {
+        // This service signs through chain-gang (create_sighash,
+        // Wallet::sign_sighash), and since chain-gang 0.16 the crates it shares
+        // with mapi-lite do too (CS-790, CS-792). k256 is chain-gang's own
+        // dependency; naming it here would bring back a version to keep in
+        // step with chain-gang's.
+        let manifest = std::fs::read_to_string("Cargo.toml").expect("reading Cargo.toml");
+        if let Some(line) = names_k256(&manifest) {
+            panic!(
+                "Cargo.toml depends on k256 directly ({line:?}); sign and verify through \
+                 chain-gang (Wallet, util::ecdsa)"
+            );
+        }
+    }
+
+    #[test]
+    fn names_k256_finds_every_way_to_declare_it() {
+        for declared in [
+            "[dependencies]\nk256 = \"0.14\"",
+            "k256.workspace = true",
+            "k256 = { version = \"0.14\", default-features = false }",
+            "[dependencies.k256]\nversion = \"0.14\"",
+            "[dev-dependencies.k256]\nversion = \"0.14\"",
+            "[target.'cfg(unix)'.dependencies.k256]\nversion = \"0.14\"",
+            "ecdsa = { package = \"k256\", version = \"0.14\" }",
+            "\"k256\" = \"0.14\"",
+            "'k256' = \"0.14\"",
+            "\"k256\".workspace = true",
+            "[dependencies.\"k256\"]\nversion = \"0.14\"",
+            "ecdsa = { package = 'k256', version = \"0.14\" }",
+        ] {
+            assert!(names_k256(declared).is_some(), "missed: {declared}");
+        }
+        for clean in [
+            "# k256 = \"0.14\" is chain-gang's business",
+            "zeroize = \"1.9\"  # in the graph through k256",
+            "[dependencies]\nk2567 = \"1\"",
+            "[dependencies.k2567]",
+            "\"k2567\" = \"1\"",
+            "",
+        ] {
+            assert!(names_k256(clean).is_none(), "false match: {clean}");
+        }
+    }
+
     #[test]
     fn reqwest_resolves_to_exactly_one_package() {
         // uls-client's error type wraps reqwest::Error, and this crate hands
